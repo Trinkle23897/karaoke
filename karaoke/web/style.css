@@ -28,7 +28,7 @@
 .search-more{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;min-height:108px;padding:24px 0;color:var(--muted);font-size:12px}.search-more button{min-height:44px;padding:8px 22px;border:1px solid var(--line);border-radius:6px;color:var(--gold)}.search-more button:hover{background:var(--gold-soft)}.search-more button:disabled{opacity:.55}
 
 .opening-countdown{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
-.skip-intro{position:absolute;top:12px;left:12px;display:flex;align-items:center;gap:8px;min-height:44px;padding:10px 14px;border:1px solid #ffffff66;border-radius:8px;background:#171719e6;color:#fff;font-size:14px}.skip-intro:hover{background:#29292df2;border-color:#ffffffaa}.skip-intro .icon{width:16px;height:16px}
+.skip-intro{position:absolute;z-index:1;top:12px;left:12px;display:flex;align-items:center;gap:8px;min-height:44px;padding:10px 14px;border:1px solid #ffffff66;border-radius:8px;background:#171719e6;color:#fff;font-size:14px}.skip-intro:hover{background:#29292df2;border-color:#ffffffaa}.skip-intro .icon{width:16px;height:16px}
 
 /* Queued acknowledgements stay legible and follow the room's current order. */
 button.is-queued{opacity:1;color:var(--muted);border-color:var(--line);background:var(--panel-raised)}.music-add small,.preview-actions button small{display:block;font-size:11px;line-height:1.4;color:var(--muted)}
@@ -205,7 +205,8 @@ body[data-view="player"] .workspace{
   .player-heading{display:contents}
   .player-heading h1{display:-webkit-box;white-space:normal;text-wrap:balance;font-size:16px}
   .player-heading .song-info-row{display:block}
-  .player-heading .icon-button{grid-column:3;justify-self:end;width:44px;height:44px}
+  .player-heading .player-tools{grid-column:3;justify-self:end;flex-direction:column;align-items:flex-end}
+  .player-heading .icon-button{width:44px;height:44px}
   .player-stage:not(.is-fullscreen){grid-area:1 / 2;height:100%;margin:0;align-items:center}
   .transport,.player-stage.is-fullscreen .transport{
     padding:4px max(12px, env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
@@ -230,3 +231,10 @@ body[data-view="player"] .workspace{
   .player-stage.is-fullscreen .transport-buttons{grid-area:playback}
   .player-stage.is-fullscreen .skip-intro{grid-area:intro;justify-content:center}
 }
+
+/* Who controls this player, or which player this page controls. */
+.player-tools{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.remote-toggle{min-height:44px;padding:0 12px;border-radius:8px;font-size:13px;color:var(--muted);white-space:nowrap}
+.remote-toggle:hover{background:var(--panel)}.remote-toggle[aria-pressed="true"]{color:var(--gold)}
+.remote-target{max-width:200px;min-height:44px;padding:6px 10px;border:0;border-right:10px solid transparent;border-radius:8px;background:var(--panel);color:var(--text);font:inherit;font-size:13px}
+.is-remote .screen-cover p{margin:0;font-size:16px;color:#fff}

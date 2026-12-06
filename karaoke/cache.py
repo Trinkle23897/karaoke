@@ -2,11 +2,13 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import stat
 import time
 from collections import Counter
+from functools import lru_cache
 from typing import TypedDict
 from uuid import UUID
 
@@ -16,12 +18,30 @@ from .stage_cache import digest, retained_files
 GIB = 1024**3
 
 
-def valid_artifact(folder, artifact, *, verify_hash):
+def file_stamp(path):
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('Not a regular file')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=65536)
+def _artifact_digest(path, stamp):
+    # ctime catches in-place edits even if a tool restores the original mtime.
+    value = digest(path)
+    if file_stamp(path) != stamp:
+        raise ValueError('File changed during verification')
+    return value
+
+
+def valid_artifact(folder, artifact, *, verify_hash=True):
     try:
         path = folder/artifact['path']
-        return (path.resolve() == path and path.is_relative_to(folder) and path.is_file() and
-                path.stat().st_size == artifact['bytes'] > 0 and
-                (not verify_hash or digest(path) == artifact.get('sha256')))
+        if not path.is_relative_to(folder) or path.resolve() != path:
+            return False
+        stamp = file_stamp(path)
+        return (stamp[2] == artifact['bytes'] > 0 and
+                (not verify_hash or _artifact_digest(path, stamp) == artifact.get('sha256')))
     except (KeyError, TypeError, ValueError, OSError, RuntimeError):
         return False
 
@@ -36,14 +56,65 @@ def lyrics_unavailable(result):
             or (quality.get('playback_fallback') or {}).get('subtitle_mode') == 'unavailable')
 
 
-def can_restore_video(folder, result, *, verify_hash=False):
+@lru_cache(maxsize=16384)
+def _usable_cues(path, sha256, duration):
+    # The caller verified these bytes. Recheck the timeline only for a new publication.
+    try:
+        cues = json.loads(path.read_text())
+        return isinstance(cues, list) and bool(cues) and all(
+            cue['text'].strip() and 0 <= cue['start'] < cue['end'] <= duration+.001 for cue in cues)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def playback_problem(folder, result, *, video=True):
+    """Return the first unusable part of a publication, including older two/three-track layouts."""
+    result = result or {}
+    artifacts = result.get('artifacts') or {}
+    cues = artifacts.get('subtitles')
+    duration, gain = result.get('duration_seconds'), result.get('shared_preview_gain')
+    if lyrics_unavailable(result) or not cues or not valid_artifact(folder, cues):
+        return 'subtitles'
+    if not isinstance(duration, (int, float)) or not 0 < duration < math.inf:
+        return 'audio'
+    try:
+        if not _usable_cues(folder/cues['path'], cues['sha256'], duration):
+            return 'subtitles'
+    except OSError:
+        return 'subtitles'
+    if (not isinstance(gain, (int, float)) or not 0 < gain <= 1 or
+            any(not valid_artifact(folder, artifacts.get(name)) for name in playback_stems(artifacts))):
+        return 'audio'
+    if video and not valid_artifact(folder, artifacts.get('mv')):
+        return 'mv'
+    return None
+
+
+def playback_state(folder, job):
+    """Preparation can fail while a previous publication is still playable."""
+    status, error = job['status'], job.get('error')
+    missing = lyrics_unavailable(job.get('result'))
+    refresh_error = None
+    restoring = job.get('restore_video') and status in ('failed', 'cancelled')
+    if status in ('completed', 'video_evicted') or restoring:
+        problem = playback_problem(folder, job.get('result'), video=status != 'video_evicted')
+        missing = problem == 'subtitles'
+        if restoring and not problem:
+            status, refresh_error, error = 'completed', error, None
+        elif problem and not restoring:
+            status = 'failed'
+            label = {'subtitles':'字幕', 'audio':'音轨', 'mv':'视频'}[problem]
+            error = dict(code='prepare_lyrics_failed' if missing else f'invalid_{problem}',
+                         message=f'{label}缺失或损坏，请重试')
+    return dict(status=status, error=error, lyrics_unavailable=missing, video_refresh_error=refresh_error)
+
+
+def can_restore_video(folder, result, *, verify_hash=True):
     """Only discard an MV when its expensive inputs and source identity survive."""
     try:
         artifacts = result['artifacts']
         required = {'subtitles', *playback_stems(artifacts)}
-        if lyrics_unavailable(result) or not required <= artifacts.keys() or not result['reconstruction']['source_pcm_sha256']:
-            return False
-        if not result['language'] or not 0 < result['shared_preview_gain'] <= 1 or result['duration_seconds'] <= 0:
+        if not result['reconstruction']['source_pcm_sha256'] or not result['language'] or playback_problem(folder, result, video=False):
             return False
         video = folder/artifacts.get('mv', {'path':'mv.mp4'})['path']
         if video.resolve() != video or not video.is_relative_to(folder):
@@ -52,7 +123,7 @@ def can_restore_video(folder, result, *, verify_hash=False):
             if name in ('mv', 'poster'):
                 continue
             path = folder/artifact['path']
-            if path == video or not valid_artifact(folder, artifact, verify_hash=verify_hash):
+            if path == video or (name not in required and not valid_artifact(folder, artifact, verify_hash=verify_hash)):
                 return False
         return True
     except (KeyError, TypeError, ValueError, OSError, RuntimeError):
@@ -154,8 +225,17 @@ class SongCache:
     @staticmethod
     def room_state(db):
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='room'").fetchone():
-            return json.loads(db.execute('SELECT state FROM room WHERE id=1').fetchone()[0])
+            return json.loads(db.execute("SELECT json_remove(state, '$.history') FROM room WHERE id=1").fetchone()[0])
         return {}
+
+    def resident_jobs(self):
+        # Only registered directories count. Fully evicted jobs remain in SQLite
+        # indefinitely; neither their metadata nor unrelated files need scanning.
+        with os.scandir(self.store.root) as entries:
+            ids = [e.name for e in entries if len(e.name) == 36 and e.is_dir(follow_symlinks=False)]
+        with self.store.connect() as db:
+            rows = db.execute('SELECT doc FROM jobs WHERE id IN (SELECT value FROM json_each(?))', (json.dumps(ids),))
+            return [json.loads(row[0]) for row in rows]
 
     def protected(self, jobs):
         ids = {j['id'] for j in jobs if j['status'] in ('queued', 'running')}
@@ -251,7 +331,7 @@ class SongCache:
     def deduplicate(self, job):
         """Share immutable media by verified bytes, never by song title."""
         folder = self.folder(job['id'])
-        others = [other for other in self.store.list(-1)
+        others = [other for other in self.resident_jobs()
                   if other['id'] != job['id'] and other['status'] in ('completed', 'video_evicted')]
         for artifact in (job.get('result') or {}).get('artifacts', {}).values():
             path = folder/artifact['path']
@@ -313,22 +393,26 @@ class SongCache:
                     break
             return
 
-    def enforce(self, reserve=0):
-        jobs = self.store.list(-1)
-        protected = self.protected(jobs)
+    def inventory(self):
+        """Read-only disk scan. Periodic worker checks can run it off the API loop."""
+        jobs = self.resident_jobs()
         usage = CacheUsage()
-        sizes = {j['id']: usage.refresh(self.folder(j['id'])) for j in jobs}
-        free = shutil.disk_usage(self.store.root).free
-        under_pressure = not self.within_limit(usage.used + reserve) or free < self.minimum_free + reserve
-        candidates = sorted((j for j in jobs if j['id'] not in protected and
-                             j['status'] in ('completed', 'video_evicted', 'failed', 'cancelled', 'evicted', 'audio_ready', 'source_ready')),
-                            key=lambda j: (j.get('last_accessed_at', j['created_at']), j['id']))
+        retained = set()
+        for job in jobs:
+            folder = self.folder(job['id'])
+            usage.refresh(folder)
+            for name in self.source_files(job):
+                retained.update(file_sizes(folder/name))
+        return jobs, usage, retained, shutil.disk_usage(self.store.root).free
+
+    def reclaim(self, candidates, protected, usage, free, reserve):
+        candidates.sort(key=lambda j: (j.get('last_accessed_at', j['created_at']), j['id']))
         # Discard unused working files before evicting any playable media.
         for job in candidates:
             if self.within_limit(usage.used + reserve) and free >= self.minimum_free + reserve:
                 break
             self.compact(job, deduplicate=False)
-            sizes[job['id']] = usage.refresh(self.folder(job['id']))
+            usage.refresh(self.folder(job['id']))
             free = shutil.disk_usage(self.store.root).free
         retained = {}
         for job in candidates:
@@ -345,7 +429,9 @@ class SongCache:
             if self.within_limit(usage.used + reserve) and free >= self.minimum_free + reserve:
                 break
             folder = self.folder(job['id'])
-            if job['status'] in ('failed', 'audio_ready', 'source_ready') and (folder/'download/source.mkv').is_file():
+            published = job['status'] == 'completed' or (job.get('restore_video') and
+                job['status'] in ('failed', 'cancelled') and playback_state(folder, job)['status'] == 'completed')
+            if not published and job['status'] in ('failed', 'audio_ready', 'source_ready') and (folder/'download/source.mkv').is_file():
                 source_info = folder/'source.json'
                 try:
                     audio_only = json.loads(source_info.read_text()).get('audio_only')
@@ -354,7 +440,7 @@ class SongCache:
                 if audio_only or retained[job['id']]:
                     continue  # Keep pure audio and every required offline input.
                 video = folder/'download/source.mkv'
-            elif job['status'] == 'completed':
+            elif published:
                 result = job['result'] or {}
                 artifacts = result.get('artifacts', {})
                 if (not {'mv', 'subtitles', *playback_stems(artifacts)} <= artifacts.keys() or
@@ -367,18 +453,18 @@ class SongCache:
             else:
                 continue
             video.unlink(missing_ok=True)
-            sizes[job['id']] = usage.refresh(folder)
+            usage.refresh(folder)
             free = shutil.disk_usage(self.store.root).free
-            if job['status'] == 'completed':
+            if published:
                 job.update(status='video_evicted', restore_video=True)
                 self.store.update(job['id'], status='video_evicted', restore_video=True, evicted_at=time.time())
         for job in candidates:
             if self.within_limit(usage.used + reserve) and free >= self.minimum_free + reserve:
                 break
-            size = sizes[job['id']]
+            folder = self.folder(job['id'])
+            size = sum(usage.folders[folder].values())
             if job['id'] in protected or size <= retained[job['id']]:
                 continue
-            folder = self.folder(job['id'])
             if retained[job['id']]:
                 self.compact(job, source_only=True)
                 self.store.update(job['id'], status='source_ready', result=None, audio_result=None,
@@ -389,15 +475,33 @@ class SongCache:
                                   restore_video=False, active_stages=[], evicted_at=time.time())
             usage.refresh(folder)
             free = shutil.disk_usage(self.store.root).free
-        # Active jobs can grow while other folders are being reclaimed.
-        used = self.total_size(self.folder(j['id']) for j in jobs) if under_pressure else usage.used
-        free = shutil.disk_usage(self.store.root).free if under_pressure else free
-        candidate_ids = {j['id'] for j in candidates} - protected
-        retained_paths = [self.folder(j['id'])/name for j in candidates for name in self.source_files(j)]
-        blocked = self.total_size([self.folder(j['id']) for j in jobs if j['id'] not in candidate_ids] + retained_paths)
-        evictable = max(0, used-blocked)
+
+    def enforce(self, reserve=0, *, inventory=None):
+        jobs, usage, retained, free = inventory or self.inventory()
+        protected = self.protected(jobs)
+        eligible = ('completed', 'video_evicted', 'failed', 'cancelled', 'evicted', 'audio_ready', 'source_ready')
+        if not self.within_limit(usage.used + reserve) or free < self.minimum_free + reserve:
+            if inventory is not None:
+                # A concurrent scan cannot authorize deletion. Re-read job state,
+                # queue membership, leases and LRU on the owning loop first.
+                return self.enforce(reserve)
+            candidates = [j for j in jobs if j['id'] not in protected and j['status'] in eligible]
+            self.reclaim(candidates, protected, usage, free, reserve)
+            # Active jobs may have grown during reclamation.
+            jobs, usage, retained, free = self.inventory()
+        held = set(retained)
+        blocked = set()
+        for job in jobs:
+            files = usage.folders[self.store.root/job['id']]
+            if job['id'] in protected:
+                held.update(files)
+            elif job['status'] not in eligible:
+                blocked.update(files)
+        used = usage.used
+        protected_bytes = sum(usage.sizes.get(inode, 0) for inode in held)
+        evictable = used - protected_bytes - sum(usage.sizes[inode] for inode in blocked - held)
         stats: CacheStats = dict(used_bytes=used, limit_bytes=self.limit, evictable_bytes=evictable,
-                     protected_bytes=self.total_size([self.folder(i) for i in protected] + retained_paths),
+                     protected_bytes=protected_bytes,
                      free_bytes=free, can_prepare=self.within_limit(used-evictable+self.headroom) and
                      free+evictable >= self.minimum_free+self.headroom)
         # Disk free-space changes from unrelated apps need not generate SSE traffic.

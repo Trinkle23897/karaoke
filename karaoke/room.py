@@ -11,7 +11,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from .cache import can_restore_video, lyrics_unavailable
+from .cache import can_restore_video, playback_state, valid_artifact
 from .job_schema import JobRequest, download_backoff, playback_version, thumbnail_url
 
 PRESETS = {
@@ -101,6 +101,17 @@ class RoomFeed:
     def encode(value):
         return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
+    def recheck_media(self, job_id):
+        # File damage outside the worker doesn't generate a job update. Wake
+        # viewers once if a rejected read invalidates the advertised song.
+        if self.generation != self.room.updates.generation:
+            return
+        if any(row.get('job_id') == job_id and row['status'] == 'completed'
+               for key in ('entries', 'library') for row in self.data[key]):
+            job = self.room.store.read(job_id)
+            if not job or playback_state(self.room.store.root/job_id, job)['status'] != 'completed':
+                self.room.updates.publish()
+
     def frame(self, previous, job_id=None):
         generation = self.room.updates.generation
         if generation != self.generation:
@@ -115,6 +126,10 @@ class RoomFeed:
                     before, after = ({item['id']: item for item in rows} for rows in (old, value))
                     # Legacy history can contain duplicate IDs. Replace that list.
                     if len(before) == len(old) and len(after) == len(value):
+                        added = len(value) - len(old)
+                        if key == 'history' and added > 0 and value[added:] == old:
+                            collections[key] = dict(upsert=value[:added], remove=[], prepend=True)
+                            continue
                         delta = dict(upsert=[item for ident, item in after.items() if before.get(ident) != item],
                                      remove=[ident for ident in before if ident not in after])
                         if list(before) != list(after):
@@ -127,13 +142,18 @@ class RoomFeed:
             self.generation = generation
             self.personal = {}
             common = dict(stream=self.stream, sequence=generation)
-            self.full = ('event: room\ndata: ' + self.encode(dict(data, **common))[:-1]).encode()
+            self.full = None
             self.delta = ('event: room_patch\ndata: ' + self.encode(dict(common, base=self.base, changes=changes, collections=collections))[:-1]).encode()
         if job_id not in self.personal:
             self.personal[job_id] = self.encode(self.room.describe(dict(id=job_id, job_id=job_id))) if job_id else 'null'
         # A slow/new viewer gets a full snapshot; never apply a delta across a gap.
-        delta = previous is not None and previous == self.base
-        body = self.delta if delta else self.full
+        if previous is not None and previous == self.base:
+            body = self.delta
+        else:
+            if self.full is None:
+                full = dict(self.data, stream=self.stream, sequence=generation)
+                self.full = ('event: room\ndata: ' + self.encode(full)[:-1]).encode()
+            body = self.full
         # Yield the shared body separately: concatenating it would retain one
         # full-library string for every slow connection until its next write.
         return (body, f',"server_time":{time.time()},"playback_entry":{self.personal[job_id]}}}\n\n'.encode())
@@ -214,34 +234,31 @@ class Room:
         if job is None:
             return dict(**entry, title='歌曲已不可用', artist='', status='failed', artifacts={})
         result, inputs = job.get('result') or {}, job['input']
-        missing = lyrics_unavailable(result)
-        status = 'unprepared' if job['status'] in ('audio_ready', 'source_ready', 'cancelled') else job['status']
-        error = job.get('error')
-        if missing and status in ('completed', 'video_evicted'):
-            status = 'failed'
-            error = dict(code='prepare_lyrics_failed', message='歌词暂缺，请重试以重新准备这首歌')
+        folder = self.store.root/job['id']
+        availability = playback_state(folder, job)
+        if availability['status'] in ('audio_ready', 'source_ready', 'cancelled'):
+            availability['status'] = 'unprepared'
         artifacts = {key: artifact_url(job['id'], key, value)
                      for key, value in result.get('artifacts', {}).items()
-                     if key != 'poster' or (self.store.root/job['id']/value['path']).is_file()}
+                     if key != 'poster' or valid_artifact(folder, value)}
         song_info = job.get('song_info') or {}
         featured = (next((s for s in self.featured() if s['url'] == inputs['url']), {})
                     if catalog is None else catalog.get(inputs['url'], {}))
         return dict(**entry,
             title=inputs.get('title') or result.get('title') or song_info.get('title') or featured.get('title') or '新点的歌',
             artist=inputs.get('artist') or result.get('artist') or song_info.get('artist') or featured.get('artist', ''),
-            url=inputs['url'], status=status,
+            url=inputs['url'], **availability,
             active_stages=job.get('active_stages', []),
             stage_progress=job.get('stage_progress', {}) if job['status'] == 'running' else {},
             preparation_started_at=job.get('started_at') if job['status'] == 'running' else None,
             next_retry_at=(job.get('download_retry') or {}).get('next_retry_at') if job['status'] == 'queued' else None,
             language=result.get('language') or song_info.get('language') or inputs.get('language') or featured.get('language', ''),
-            error=error, duration=result.get('duration_seconds') or song_info.get('duration_seconds', 0),
+            duration=result.get('duration_seconds') or song_info.get('duration_seconds', 0),
             poster=(artifacts['poster']
                     if (job['status'] == 'completed' or job.get('restore_video')) and 'poster' in artifacts
                     else thumbnail_url(song_info.get('thumbnail')) or featured.get('poster')),
             lyrics_need_review=(result.get('validation_scope') == 'playback_with_lyrics_review' or
                                 result.get('quality', {}).get('lyrics_provenance', {}).get('needs_review', False)),
-            lyrics_unavailable=missing,
             opening_countdown=result.get('quality', {}).get('opening_countdown'),
             artifacts=artifacts, playback_version=playback_version(result))
 
@@ -310,14 +327,10 @@ class Room:
             url = job['input']['url']
             if seen.get(url) == 2:
                 continue
-            result = job.get('result') or {}
-            artifacts = result.get('artifacts', {})
-            missing = lyrics_unavailable(result)
-            ready = job['status'] == 'completed' and not missing and bool(artifacts) and all(
-                (self.store.root/job['id']/a['path']).is_file() for name, a in artifacts.items() if name != 'poster')
-            if ready:
+            info = self.describe(dict(id=job['id'], job_id=job['id']), job, catalog=catalog)
+            if info['status'] == 'completed':
                 priority = 2
-            elif job.get('restore_video') and can_restore_video(self.store.root/job['id'], result):
+            elif job.get('restore_video') and can_restore_video(self.store.root/job['id'], job.get('result')):
                 priority = 1
             else:
                 # Cancelling a replacement must not mask the previous result.
@@ -326,18 +339,15 @@ class Room:
                 continue
             seen[url] = priority
             song = by_url.get(url)
-            info = self.describe(dict(id=job['id'], job_id=job['id']), job, catalog=catalog)
             if song is None:
                 song = dict(id=job['id'])
                 songs.append(song)
                 by_url[url] = song
             song.update({key: info[key] for key in ('title', 'artist', 'url', 'language', 'duration',
                 'poster', 'status', 'active_stages', 'stage_progress', 'preparation_started_at', 'next_retry_at', 'error',
-                'artifacts', 'playback_version', 'lyrics_unavailable', 'lyrics_need_review')})
-            can_add_by_id = ready or missing or job.get('restore_video') or job['status'] in ('queued', 'running')
+                'artifacts', 'playback_version', 'lyrics_unavailable', 'lyrics_need_review', 'video_refresh_error')})
+            can_add_by_id = job.get('restore_video') or job['status'] in ('queued', 'running', 'completed')
             song['job_id'] = job['id'] if can_add_by_id else None
-            if info['status'] == 'completed' and not ready:
-                song.update(status='evicted', poster=None)
         return songs
 
     def refresh_video(self, job):
@@ -368,23 +378,17 @@ class Room:
                     return self.snapshot()
         if request.job_id:
             job = self.store.read(request.job_id)
-            missing = job and lyrics_unavailable(job.get('result'))
-            if job and (request.force or missing or job['status'] in ('evicted', 'video_evicted', 'cancelled', 'audio_ready', 'source_ready')
-                        or (job['status'] == 'failed' and job.get('restore_video'))):
-                version = job['pipeline_version'] if job.get('restore_video') and not request.force and not missing else self.version
+            if not job or (job['status'] == 'failed' and not job.get('restore_video') and not request.force):
+                raise HTTPException(404, '这首歌的任务已不可用，请重新提交链接')
+            if request.force or (job['status'] not in ('queued', 'running') and not self.refresh_video(job)
+                                 and playback_state(self.store.root/job['id'], job)['status'] != 'completed'):
                 try:
                     payload = JobRequest(**{**job['input'], 'force': request.force})
                 except ValueError as error:
                     raise HTTPException(422, '这首歌的来源已不支持重新准备，请使用 YouTube 视频链接') from error
-                job, cached = self.store.create(payload, version)
+                job, cached = self.store.create(payload, self.version)
                 if not cached:
                     self.worker.queue.put_nowait(job['id'])
-            elif not job or job['status'] not in ('completed', 'queued', 'running'):
-                raise HTTPException(404, '这首歌的任务已不可用，请重新提交链接')
-            elif job['status'] == 'completed' and not self.refresh_video(job):
-                if not all((self.store.root/job['id']/a['path']).is_file()
-                           for name, a in job['result']['artifacts'].items() if name != 'poster'):
-                    raise HTTPException(409, '这首歌的文件已不可用，请重新提交链接')
         else:
             try:
                 payload = JobRequest(url=request.url, title=request.title, force=request.force)
@@ -461,7 +465,7 @@ class Room:
                     state['entries'].remove(current)
                 entry = next((e for e in state['entries'] if e != current), None)
             else:
-                if current and current != entry and 'played_at' in current:
+                if current and current != entry and 'played_at' in current and self.describe(current)['status'] == 'completed':
                     removed = current
                     state['entries'].remove(current)
                 state['entries'].remove(entry)
@@ -507,9 +511,10 @@ class Room:
             assert entry is not None  # Missing entries were handled above.
             old = self.store.read(entry['job_id'])
             waiting = old['status'] == 'queued' and (old.get('download_retry') or {}).get('next_retry_at')
-            missing = lyrics_unavailable(old.get('result'))
-            if (action == 'reprepare' and old['status'] != 'completed') or (
-                    action == 'retry' and self.describe(entry, old)['status'] != 'failed' and not waiting):
+            folder = self.store.root/old['id']
+            availability = playback_state(folder, old)
+            if (action == 'reprepare' and availability['status'] != 'completed') or (
+                    action == 'retry' and availability['status'] != 'failed' and old['status'] != 'failed' and not waiting):
                 raise HTTPException(409, '歌曲状态已改变，请查看最新进度')
             try:
                 payload = JobRequest(**{**old['input'], 'force': action == 'reprepare'})
@@ -523,7 +528,10 @@ class Room:
                 job = self.store.update(old['id'], error=None,
                     download_retry={**old['download_retry'], 'next_retry_at': None, 'count': 0})
                 cached = False
-            elif action == 'retry' and not missing:
+            elif action == 'retry' and self.store.refresh_video(old['id']):
+                job, cached = old, False
+            elif (action == 'retry' and old['status'] == 'failed'
+                    and (not old.get('restore_video') or can_restore_video(folder, old.get('result')))):
                 job, cached = self.store.retry(old['id'], self.version), False
             else:
                 job, cached = self.store.create(payload, self.version)

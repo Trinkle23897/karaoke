@@ -20,7 +20,7 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 网页使用 `GET /v1/room/events` 的 SSE 长连接，不轮询。初次连接和漏过更新时收到 `room` 完整快照；连续更新收到 `room_patch`。同一次状态变化共用一次快照读取和 JSON 编码。
 
-完整快照带 `stream`（服务实例标识）和 `sequence`（推送序号，区别于命令的 `revision`）。补丁带同一 `stream`、`base`、`sequence`、`changes` 和 `collections`：`changes` 替换顶层字段；`entries`、`history`、`library` 按 ID 提供 `upsert`、`remove`，顺序变化时另给完整 ID `order`。包含重复 ID 的旧列表直接整体替换。客户端只有持有同一流的 `base` 才应用补丁，否则重连取完整快照。`server_time` 和本连接的 `playback_entry` 随每帧发送，不放进共享缓存。慢连接只保留一次更新通知，不累积补丁队列。每份共享快照的待唱列表和曲库复用同一批任务记录，目录信息只读取一次。
+完整快照带 `stream`（服务实例标识）和 `sequence`（推送序号，区别于命令的 `revision`）。补丁带同一 `stream`、`base`、`sequence`、`changes` 和 `collections`。`changes` 替换顶层字段。`entries`、`history`、`library` 按 ID 提供 `upsert`、`remove`。已唱记录只在开头新增时，`history.prepend` 为 `true`，把 `upsert` 中的记录按给定顺序插到原列表前面。其他顺序变化附完整 ID 列表 `order`。包含重复 ID 的旧列表直接整体替换。客户端只有持有同一流的 `base` 才应用补丁，否则重连取完整快照。`server_time` 和本连接的 `playback_entry` 随每帧发送，不放进共享缓存。慢连接只保留一次更新通知，不累积补丁队列。每份共享快照的待唱列表和曲库复用同一批任务记录，目录信息只读取一次。
 
 曲库按索引读取排队／运行任务、已完成／可恢复媒体及所有待唱项，并补齐这些来源的最新记录；任务总数超过 1,000 条也保留旧成品。没有成品媒体且已移出待唱的历史失败不参与快照，任务记录和检查点仍保留，供查询及再次点歌时复用。
 
@@ -28,7 +28,7 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 处理中的房间条目和曲库歌曲通过 `preparation_started_at` 提供本次开始时间（ISO 8601），其他状态为 `null`。前端结合快照的 `server_time` 校正时钟并显示累计用时，不额外轮询；重试使用新一次处理的开始时间。
 
-待唱 `entries`、本机选曲 `playback_entry` 和曲库 `library` 的任务条目都带歌词标记。`lyrics_unavailable` 表示缺字幕，优先于 `lyrics_need_review`（歌词或对齐待复核）。旧成品明确缺字幕时按准备失败展示。按任务 ID 点歌或原位 `retry` 都会按原请求重新准备。
+待唱 `entries`、本机选曲 `playback_entry` 和曲库 `library` 的任务条目都带歌词标记。`lyrics_unavailable` 表示缺字幕，优先于 `lyrics_need_review`（歌词或对齐待复核）。字幕缺失、正文为空或时间无效时显示准备失败。读取时发现音轨、字幕或视频损坏，会推送失败状态并保留待唱项。`retry` 按原请求修复，保留条目 ID 和位置。
 
 常规歌词查找和同源人工字幕都未取得正文时，任务必须返回 `failed`、`error.code=prepare_lyrics_failed`，保留音轨与查找诊断，不发布无字幕成品。空字幕时间轴一律不能通过产物验收，旧的 `playback_without_lyrics` 标记也不例外；已有正文的对齐失败继续按原有规则处理。
 
@@ -60,9 +60,9 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 按任务 ID 点歌或提交相同输入时，服务检查 `result.artifacts.mv.render_key`。它由当前字幕样式、字体文件和渲染代码决定。旧 MV 缺少这个键、版本过期或视频已被回收时，只要原音轨、字幕时间轴和来源指纹齐全，就在原任务上重绘 MV。正在播放或传输的歌曲留到下次点歌时更新。
 
-重绘保留任务缓存键、`pipeline_version` 和音轨的 `playback_version`。新 MV 完整解码并通过校验后才替换旧文件，下载 URL 中的 `v` 取新文件的 SHA-256。执行重绘的流水线版本记为 `presentation_pipeline_version`。
+重绘保留任务缓存键、`pipeline_version` 和音轨的 `playback_version`。新 MV 完整解码并通过校验后才替换旧文件，下载 URL 中的 `v` 取新文件的 SHA-256。执行重绘的流水线版本记为 `presentation_pipeline_version`。任务的 `playable` 表示现有成品能否播放。重绘失败时保留任务的 `failed` 状态和错误。旧成品校验通过时，房间和曲库显示 `completed`，并在 `video_refresh_error` 中提供重绘错误。待唱项可用 `retry` 重新更新画面。
 
-网页普通点歌额外传 `if_absent: true`：服务端按同源视频判重，已在待唱队列时不新增条目或重复启动处理；已知任务 ID 继续重播该成品，URL 准备入口按上述版本规则处理。该检查与入队在单服务事件循环内完成，两个客户端同时点同一首也只入队一次；不同来源的同名歌曲仍分别入队。「已唱 → 再点」传 `false`，允许主动重复演唱。省略该字段仍保留原 API 的重复入队行为。
+网页普通点歌传入 `if_absent: true`。服务端按视频来源判重，在同一个事件循环内检查并入队。两台设备同时点同一版只加一次，不同版本的同名歌曲分别入队。按任务 ID 点歌可重播该成品。粘贴链接时一并提交原始 URL 和手填歌名，由服务端解析视频 ID，按完整输入匹配缓存。「已唱 → 再点」传 `false`，允许重复演唱。省略该字段也允许重复入队。
 
 `levels` 独立调整三个声部，支持部分更新，例如 `{ "action": "levels", "levels": { "backing_vocals": 0.35, "lead_vocals": 0.2 } }`。键为 `instrumental`、`backing_vocals`、`lead_vocals`，值为 0–1 的有限数。房间快照中的 `levels` 包含全部三个值，手动设置不对应预设时 `mix` 为 `custom`。切歌、暂停、定位不改变音量；选择 `mix` 预设则重置三个值。`storage` 随房间 SSE 快照推送，前端不轮询。
 

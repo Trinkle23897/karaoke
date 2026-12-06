@@ -29,7 +29,17 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from .cache import GIB, CacheFull, SongCache, can_restore_video, lyrics_unavailable, valid_artifact
+from .cache import (
+    GIB,
+    CacheFull,
+    SongCache,
+    can_restore_video,
+    file_stamp,
+    lyrics_unavailable,
+    playback_problem,
+    playback_state,
+    valid_artifact,
+)
 from .job_schema import (
     JobRequest,
     download_backoff,
@@ -119,19 +129,16 @@ def job_cache_key(payload, version):
 def validated_result(folder):
     result = json.loads((folder/'result.json').read_text())
     artifacts = result['artifacts']
-    if not {'mv', 'subtitles', *playback_stems(artifacts)} <= artifacts.keys():
-        raise ValueError('Pipeline omitted a required output')
-    for name, artifact in list(artifacts.items()):
-        if not valid_artifact(folder, artifact, verify_hash=True):
+    problem = playback_problem(folder, result)
+    if problem:
+        raise ValueError(f'Invalid playback output: {problem}')
+    for name in artifacts.keys() - {'mv', 'subtitles', *playback_stems(artifacts)}:
+        if not valid_artifact(folder, artifacts[name]):
             if name == 'poster':
                 logging.getLogger(__name__).warning('Job %s: optional poster unavailable', folder.name)
                 del artifacts[name]
             else:
                 raise ValueError(f'Invalid result artifact: {name}')
-    cues = json.loads((folder/artifacts['subtitles']['path']).read_text())
-    if lyrics_unavailable(result) or not isinstance(cues, list) or not cues or not all(
-            cue['text'].strip() and 0 <= cue['start'] < cue['end'] <= result['duration_seconds']+.001 for cue in cues):
-        raise ValueError('No usable subtitle timeline')
     return result
 
 
@@ -267,34 +274,35 @@ class Store:
             if len(self.access_times) > 1024:
                 self.access_times.popitem(last=False)
 
+    def media_in_use(self, db, job_id):
+        # A legacy room can be playing without a browser lease.
+        if self.cache.leases[job_id]:
+            return True
+        state = self.cache.room_state(db)
+        return state.get('playing') and any(e['id'] == state['current_id'] and e['job_id'] == job_id
+                                            for e in state['entries'])
+
     def queue_stale_video(self, db, doc):
         """Upgrade a requested MV once, under the caller's write transaction."""
         from .pipeline import video_render_key
         job_id = doc['id']
         result = doc.get('result') or {}
         mv = result.get('artifacts', {}).get('mv')
-        if not mv or self.cache.leases[job_id]:
-            return False
         folder = self.cache.folder(job_id)
-        if valid_artifact(folder, mv, verify_hash=False):
+        if mv and valid_artifact(folder, mv):
             try:
                 if mv.get('render_key') == video_render_key():
                     return False
             except OSError as error:
                 logging.getLogger(__name__).warning('Job %s: keeping cached MV, renderer unavailable: %s', job_id, error)
                 return False
-        if not can_restore_video(folder, result):
+        if self.media_in_use(db, job_id) or not can_restore_video(folder, result):
             return False
         try:
             JobRequest.model_validate(doc['input'])
         except ValueError:
             return False  # A retired source can still have a playable cached MV.
-        # Modern players hold leases. An older room can also be playing
-        # without an events connection.
-        state = self.cache.room_state(db)
-        if state.get('playing') and any(e['id'] == state['current_id'] and e['job_id'] == job_id
-                                        for e in state['entries']):
-            return False
+        result['artifacts'].setdefault('mv', dict(path='mv.mp4', bytes=0, sha256=''))
         doc['restore_video'] = True
         self.requeue(db, doc, doc.get('pipeline_version'))
         return True
@@ -333,6 +341,8 @@ class Store:
             doc = json.loads(row[0])
             if doc.get('restore_video') and not can_restore_video(self.cache.folder(job_id), doc.get('result')):
                 raise HTTPException(409, '保留的音轨或字幕不完整，无法补回视频')
+            if doc.get('restore_video') and self.media_in_use(db, job_id):
+                raise HTTPException(409, '这首歌正在使用，请稍后重试更新视频')
             return self.requeue(db, doc, version)
 
     def create(self, payload, version):
@@ -371,20 +381,25 @@ class Store:
                                 and not any((folder/'checkpoints').glob('*.json'))):
                             continue
                         return self.requeue(db, doc, version), False
-                    if doc.get('restore_video'):
-                        if doc['status'] not in ('queued', 'running'):
-                            folder = self.root/doc['id']
-                            if not can_restore_video(folder, doc.get('result')):
-                                continue
+                    folder = self.root/doc['id']
+                    if doc.get('restore_video') and doc['status'] not in ('queued', 'running'):
+                        if not can_restore_video(folder, doc.get('result')):
+                            continue
+                        if not self.media_in_use(db, doc['id']):
                             return self.requeue(db, doc, version), False
-                    if doc['status'] == 'completed' and self.queue_stale_video(db, doc):
-                        return doc, False
-                    if doc['status'] != 'completed' or all(
-                            (self.root/doc['id']/item['path']).is_file()
-                            for name, item in doc['result']['artifacts'].items() if name != 'poster'):
-                        doc['last_accessed_at'] = now()
-                        db.execute('UPDATE jobs SET doc=? WHERE id=?', (json.dumps(doc, ensure_ascii=False), doc['id']))
-                        return doc, True
+                        if playback_state(folder, doc)['status'] != 'completed':
+                            raise HTTPException(409, '这首歌正在使用，请稍后重试更新视频')
+                    if doc['status'] == 'completed':
+                        if self.queue_stale_video(db, doc):
+                            return doc, False
+                        problem = playback_problem(folder, doc.get('result'))
+                        if problem == 'mv' and self.media_in_use(db, doc['id']):
+                            raise HTTPException(409, '这首歌正在使用，请稍后重试更新视频')
+                        if problem:
+                            continue
+                    doc['last_accessed_at'] = now()
+                    db.execute('UPDATE jobs SET doc=? WHERE id=?', (json.dumps(doc, ensure_ascii=False), doc['id']))
+                    return doc, True
             job_id, stamp = str(uuid4()), now()
             doc: dict[str, Any] = dict(id=job_id, status='queued', active_stages=[], created_at=stamp, updated_at=stamp,
                        last_accessed_at=stamp, input=payload.model_dump(), result=None, error=None, pipeline_version=version)
@@ -449,14 +464,16 @@ class Worker:
         self.tasks, self.cancelled = {}, set()
         self.dispatch_errors = {}
         self.budget_checked_at, self.budget_ok = -float('inf'), True
+        self.budget_lock = asyncio.Lock()
 
-    def check_budget(self):
-        # Every job watches the same disk budget. Share its periodic scan rather
-        # than walking the whole cache once per running job on the API thread.
-        stamp = time.monotonic()
-        if not self.budget_ok or stamp-self.budget_checked_at >= 1:
-            self.budget_ok = self.store.cache.enforce(self.reserve)
-            self.budget_checked_at = stamp
+    async def check_budget(self):
+        async with self.budget_lock:
+            if not self.budget_ok or time.monotonic()-self.budget_checked_at >= 1:
+                cache = self.store.cache
+                revision = cache.revision
+                inventory = await asyncio.to_thread(cache.inventory)
+                self.budget_ok = cache.enforce(self.reserve, inventory=inventory if cache.revision == revision else None)
+                self.budget_checked_at = time.monotonic()
         return self.budget_ok
 
     @property
@@ -491,8 +508,7 @@ class Worker:
 
     def in_room(self, job_id):
         with self.store.connect() as db:
-            row = db.execute('SELECT state FROM room WHERE id=1').fetchone()
-        return any(e['job_id'] == job_id for e in json.loads(row[0])['entries'])
+            return any(e['job_id'] == job_id for e in self.store.cache.room_state(db).get('entries', []))
 
     def mark_cancelled(self, job_id):
         job = self.store.read(job_id)
@@ -567,7 +583,7 @@ class Worker:
         for job in self.store.list(100000, 'running'):
             self.store.update(job['id'], status='failed', active_stages=[],
                 error=dict(code='interrupted', message='上次服务在处理时退出；可重新提交链接'))
-        for job in self.store.list(100000):
+        for job in self.store.cache.resident_jobs():
             if job['status'] in ('completed', 'video_evicted', 'failed', 'cancelled', 'audio_ready'):
                 self.store.cache.compact(job)
         self.store.cache.enforce()
@@ -733,7 +749,7 @@ class Worker:
         async def budget():
             while True:
                 await asyncio.sleep(1)
-                if not self.check_budget():
+                if not await self.check_budget():
                     raise CacheFull('预处理达到缓存或磁盘空间限制，已停止并清理临时文件；请释放空间后重试')
 
         tasks = [asyncio.create_task(output()), asyncio.create_task(budget())]
@@ -825,6 +841,10 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
 
     def public_job(doc, request):
         result = json.loads(json.dumps(doc))
+        available = playback_state(store.root/doc['id'], doc)
+        result['playable'] = available['status'] == 'completed'
+        if doc['status'] == 'completed' and not result['playable']:
+            result.update(status='failed', error=available['error'])
         result['status_url'] = str(request.url_for('get_job', job_id=doc['id']))
         if result['result']:
             for name, artifact in result['result']['artifacts'].items():
@@ -911,7 +931,7 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
     async def add_song(payload: AddSong):
         before = {e['id'] for e in room.read()['entries']}
         state = room.add(payload)
-        added = [e for e in room.read()['entries'] if e['id'] not in before]
+        added = [dict(id=e['id'], job_id=e['job_id']) for e in state['entries'] if e['id'] not in before]
         if added:
             logging.getLogger('uvicorn.error').info('Queue add revision=%s entries=%s', state['revision'], json.dumps(added))
         return state
@@ -926,10 +946,11 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
         if payload.action in ('remove', 'finish', 'next', 'select', 'retry', 'reprepare', 'reorder'):
             logging.getLogger('uvicorn.error').info('Queue command action=%s entry=%s revision=%s removed=%s',
                 payload.action, payload.entry_id, state['revision'], json.dumps(removed))
-        for job_id in before - {e['job_id'] for e in state['entries']}:
+        retired = before - {e['job_id'] for e in state['entries']}
+        for job_id in retired:
             # Finish cleanup even if the deleting browser disconnects.
             await asyncio.shield(worker.cancel_unneeded(job_id))
-        return room.snapshot()
+        return room.snapshot() if retired else state
 
     @app.get('/v1/room/events')
     async def room_events(job_id: str | None = None, playing_entry_id: str | None = None):
@@ -971,7 +992,9 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
             raise HTTPException(404, 'Unknown job')
         if doc['status'] == 'evicted':
             raise HTTPException(410, '歌曲缓存已回收，请重新点歌')
-        if doc.get('restore_video') and name == 'mv':
+        folder = store.root/str(job_id)
+        if doc.get('restore_video') and name == 'mv' and playback_state(folder, doc)['status'] != 'completed':
+            room.feed.recheck_media(str(job_id))
             raise HTTPException(410, '视频缓存已回收，重新点歌即可补回')
         if doc['status'] != 'completed' and not doc.get('restore_video'):
             raise HTTPException(409, 'Artifacts are available when the job completes')
@@ -980,9 +1003,9 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
             raise HTTPException(404, 'Unknown artifact')
         if v is not None and v != artifact.get('sha256'):
             raise HTTPException(409, '歌曲文件已更新，请重新加载')
-        folder = store.root/str(job_id)
-        path = (folder/artifact['path']).resolve()
-        if not path.is_relative_to(folder) or not path.is_file():
+        path = folder/artifact['path']
+        if not path.is_relative_to(folder) or path.resolve() != path or not path.is_file():
+            room.feed.recheck_media(str(job_id))
             raise HTTPException(404, 'Artifact is unavailable')
         response = LeasedFileResponse(path, cache=store.cache, job_id=str(job_id),
                             record_access=False,
@@ -992,6 +1015,9 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
         try:
             if name != 'poster':
                 await run_in_threadpool(store.touch, str(job_id))
+            if not await run_in_threadpool(valid_artifact, folder, artifact):
+                room.feed.recheck_media(str(job_id))
+                raise HTTPException(409, '歌曲文件已变化，请重试准备')
         except BaseException:
             store.cache.release(str(job_id))
             raise
@@ -1004,8 +1030,10 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
             raise HTTPException(404, 'Unknown job')
         if doc['status'] == 'evicted':
             raise HTTPException(410, '歌曲缓存已回收，请重新点歌')
-        if doc['status'] != 'completed':
-            raise HTTPException(409, '歌曲尚未准备完成')
+        folder = store.root/key
+        available = playback_state(folder, doc)
+        if available['status'] != 'completed':
+            raise HTTPException(409, (available['error'] or {}).get('message') or '歌曲尚未准备完成')
         current_version = playback_version(doc['result'])
         if version is not None and version != current_version:
             raise HTTPException(409, '歌曲音轨已更新，请重新加载')
@@ -1015,22 +1043,24 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
         if stem is not None:
             store.touch(key)
         def check_publication():
-            if current_version is not None:
-                latest = store.read(key)
-                if not latest or latest['status'] != 'completed' or playback_version(latest['result']) != current_version:
-                    raise HTTPException(409, '歌曲音轨已更新，请重新加载')
+            latest = store.read(key)
+            if (not latest or playback_version(latest.get('result') or {}) != current_version
+                    or playback_state(folder, latest)['status'] != 'completed'):
+                raise HTTPException(409, '歌曲音轨已更新，请重新加载')
         try:
-            paths, info = playback_sources(store.cache.folder(key), doc['result'], sample_rate)
+            paths, info = playback_sources(folder, doc['result'], sample_rate)
             if stem is None:
                 check_publication()
                 return {**info, 'version': current_version}
             path = paths[names.index(stem)]
-            stamp = path.stat()
+            stamp = file_stamp(path)
             gain = doc['result']['shared_preview_gain']
-            cache_key = (current_version, path, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns, gain, chunk,
+            cache_key = (current_version, path, stamp, gain, chunk,
                    *(info[name] for name in ('sample_rate', 'channels', 'frames', 'chunk_frames', 'padding_frames')))
             def encode():
                 data = playback_window_bytes(path, info, chunk, gain)
+                if file_stamp(path) != stamp:
+                    raise HTTPException(409, '歌曲音轨已更新，请重新加载')
                 check_publication()  # A replacement during decoding must not enter the old cache.
                 return data
             data = playback_windows.get(cache_key, encode)
@@ -1064,6 +1094,10 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
         task.add_done_callback(finished)
         try:
             return await asyncio.shield(task)
+        except HTTPException as error:
+            if error.status_code == 409:
+                room.feed.recheck_media(key)
+            raise
         except asyncio.CancelledError:
             work.cancel()  # Cancels queued work; running threads retain leases.
             raise

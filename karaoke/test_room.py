@@ -26,11 +26,12 @@ def ready_job(store, url=URL):
     job, _ = store.create(JobRequest(url=url), 'test')
     folder = store.root/job['id']
     artifacts = {}
-    for name in ['mv', 'instrumental', 'backing_vocals', 'lead_vocals', 'instrumental_preview', 'backing_vocals_preview', 'lead_vocals_preview']:
-        (folder/name).write_bytes(b'media')
-        artifacts[name] = dict(path=name, bytes=5, sha256='fixture')
+    for name in ['mv', 'subtitles', 'instrumental', 'backing_vocals', 'lead_vocals', 'instrumental_preview', 'backing_vocals_preview', 'lead_vocals_preview']:
+        data = b'[{"text":"Hi","start":0,"end":1}]' if name == 'subtitles' else b'media'
+        (folder/name).write_bytes(data)
+        artifacts[name] = dict(path=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
     return store.update(job['id'], status='completed', result=dict(title='Test song', artist='Singer',
-                        duration_seconds=10, artifacts=artifacts))
+                        duration_seconds=10, shared_preview_gain=1., artifacts=artifacts))
 
 
 @pytest.mark.parametrize('path, key', [('/v1/library', 'songs'), ('/v1/room', 'library')])
@@ -103,6 +104,7 @@ def test_progress_snapshots_do_not_read_retired_attempts_after_database_upgrade(
         else:
             assert data['collections']['entries']['upsert'][0]['stage_progress'] == progress
         previous = room.feed.generation
+    assert asyncio.run(room.worker.check_budget())
     assert set(decoded) == {prepared['id'], active['id']}
     # Allow ample room for indexed queries and writes, but not a history scan.
     assert len(steps) < 200
@@ -120,7 +122,7 @@ def test_library_keeps_older_media_when_a_newer_completed_attempt_is_incomplete(
     older = ready_job(store)
     newer, _ = store.create(JobRequest(url=URL, force=True), 'test')
     for artifact in older['result']['artifacts'].values():
-        (tmp_path/newer['id']/artifact['path']).write_bytes(b'media')
+        (tmp_path/newer['id']/artifact['path']).write_bytes((tmp_path/older['id']/artifact['path']).read_bytes())
     store.update(newer['id'], status='completed', result=older['result'])
     if missing_newest_media:
         (tmp_path/newer['id']/'mv').unlink()
@@ -204,6 +206,92 @@ def test_room_distinguishes_missing_lyrics_from_alignment_review(tmp_path):
                 assert song['status'] == ('failed' if mode == 'unavailable' else 'completed')
 
 
+@pytest.mark.parametrize('damage', ['missing', 'truncated', 'edited', 'failed_refresh', 'no_subtitles', 'empty_timeline', 'mv', 'no_mv'])
+def test_damaged_publication_stays_queued_until_repaired(tmp_path, damage):
+    import os
+
+    from karaoke.pipeline import video_render_key
+
+    app = create_app(tmp_path, version='test', worker_command=fake_worker)
+    store = app.state.store
+    with TestClient(app) as client:
+        entry = client.post('/v1/room/entries', json=dict(url=URL, title='My take')).json()['entries'][0]
+        job_id = entry['job_id']
+        assert finished(client, job_id)['playable']
+        job = store.read(job_id)
+        result, folder = job['result'], tmp_path/job_id
+        result.update(language='English', reconstruction=dict(source_pcm_sha256='a'*64))
+        artifacts = result['artifacts']
+        artifacts['mv']['render_key'] = video_render_key()
+        store.update(job_id, result=result)
+        entry = client.get('/v1/room').json()['entries'][0]
+        manifest = f'/v1/jobs/{job_id}/playback'
+        chunk = f"{manifest}/lead_vocals/0?v={entry['playback_version']}"
+        assert client.get(chunk).status_code == 200
+        if damage == 'failed_refresh':
+            error = dict(code='verify_video_failed', message='Unexpected recording')
+            store.update(job_id, status='failed', restore_video=True, error=error)
+            fallback = client.get('/v1/room').json()['entries'][0]
+            assert fallback['status'] == 'completed' and fallback['video_refresh_error'] == error
+            assert client.get(manifest).status_code == client.get(chunk).status_code == 200
+            assert client.get(fallback['artifacts']['mv']).status_code == 200
+        feed = app.state.room.feed
+        feed.frame(None)
+        previous = feed.generation
+        path = folder/artifacts['lead_vocals']['path']
+        if damage == 'missing':
+            path.unlink()
+        elif damage == 'truncated':
+            path.write_bytes(b'')
+        elif damage == 'no_mv':
+            (folder/artifacts.pop('mv')['path']).unlink()
+            store.update(job_id, result=result)
+        elif damage in ('edited', 'failed_refresh', 'mv'):
+            name = 'mv' if damage == 'mv' else 'lead_vocals'
+            path = folder/artifacts[name]['path']
+            stamp = path.stat()
+            data = path.read_bytes()
+            path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            assert client.get(entry['artifacts'][name]).status_code == 409
+        else:
+            cues = folder/artifacts['subtitles']['path']
+            if damage == 'no_subtitles':
+                cues.unlink()
+                del artifacts['subtitles']
+            else:
+                cues.write_bytes(b'[]')
+                artifacts['subtitles'].update(bytes=2, sha256=hashlib.sha256(b'[]').hexdigest())
+            store.update(job_id, result=result)
+        assert client.get(manifest).status_code == client.get(chunk).status_code == 409
+        patch = json.loads(b''.join(feed.frame(previous)).split(b'data: ')[1])
+        assert patch['collections']['entries']['upsert'][0]['status'] == 'failed'
+        assert client.get(chunk).status_code == 409
+        assert app.state.room.updates.generation == feed.generation
+        before = client.get('/v1/room').json()
+        for song in (before['entries'][0], before['library'][0]):
+            assert song['status'] == 'failed' and song['error']
+            assert song['lyrics_unavailable'] == (damage in ('no_subtitles', 'empty_timeline'))
+        command = dict(action='finish', entry_id=entry['id'])
+        unchanged = client.post('/v1/room/commands', json=command).json()
+        assert unchanged['entries'] == before['entries'] and not unchanged['history']
+        if damage == 'mv':
+            store.cache.acquire(job_id)
+            try:
+                assert client.post('/v1/room/commands', json=dict(command, action='retry')).status_code == 409
+                assert len(store.list()) == 1
+            finally:
+                store.cache.release(job_id)
+        retry = client.post('/v1/room/commands', json=dict(command, action='retry')).json()['entries'][0]
+        assert retry['id'] == entry['id'] and retry['title'] == 'My take'
+        assert (retry['job_id'] == job_id) == (damage in ('mv', 'no_mv'))
+        assert finished(client, retry['job_id'])['playable']
+        after = client.get('/v1/room').json()
+        assert len(after['entries']) == 1 and after['entries'][0]['status'] == 'completed'
+        assert client.get(f"/v1/jobs/{retry['job_id']}/playback/lead_vocals/0").status_code == 200
+        assert client.get(after['entries'][0]['artifacts']['mv']).status_code == 200
+
+
 @pytest.mark.parametrize('point_by', ['job_id', 'url', 'retry'])
 def test_legacy_empty_subtitles_are_prepared_only_on_request(tmp_path, point_by):
     app = create_app(tmp_path, version='test', worker_command=fake_worker)
@@ -255,13 +343,14 @@ def test_poster_survives_cleanup_and_browsing_does_not_refresh_lru(tmp_path):
     job = ready_job(store)
     folder = store.root/job['id']
     (folder/'poster.jpg').write_bytes(b'cover')
-    job['result']['artifacts']['poster'] = dict(path='poster.jpg', bytes=5, sha256='fixture')
+    cover_hash = hashlib.sha256(b'cover').hexdigest()
+    job['result']['artifacts']['poster'] = dict(path='poster.jpg', bytes=5, sha256=cover_hash)
     store.update(job['id'], result=job['result'], last_accessed_at='2000-01-01T00:00:00Z')
     store.cache.compact(store.read(job['id']))
     with TestClient(app) as client:
         song = next(s for s in client.get('/v1/library').json()['songs'] if s['job_id'] == job['id'])
         poster = song['poster']
-        assert poster == f"/v1/jobs/{job['id']}/artifacts/poster?v=fixture"
+        assert poster == f"/v1/jobs/{job['id']}/artifacts/poster?v={cover_hash}"
         response = client.get(poster)
         assert response.status_code == 200 and response.content == b'cover'
         assert response.headers['content-type'] == 'image/jpeg'
@@ -1298,6 +1387,26 @@ def test_sse_shares_snapshots_and_recovers_a_slow_viewer(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
+def test_finishing_sends_only_new_performances_in_order(tmp_path):
+    room = create_app(tmp_path, version='test').state.room
+    job = ready_job(room.store)
+    one = room.add(AddSong(job_id=job['id']))['entries'][0]
+    two = room.add(AddSong(job_id=job['id']))['entries'][-1]
+    state = room.read()
+    state['history'] = [dict(id=str(uuid4()), job_id=job['id']) for _ in range(1000)]
+    room.save(state)
+    room.feed.frame(None)
+    previous = room.feed.generation
+    for entry in (one, two):
+        room.command(RoomCommand(action='finish', entry_id=entry['id'], playback_started_at=100))
+    patch = b''.join(room.feed.frame(previous))
+    delta = json.loads(patch.split(b'data: ')[1])['collections']['history']
+    assert delta['prepend'] and [e['id'] for e in delta['upsert']] == [two['id'], one['id']]
+    assert len(patch) < 4000
+    full = json.loads(b''.join(room.feed.frame(None)).split(b'data: ')[1])
+    assert full['history'] == delta['upsert'] + state['history']
+
+
 def test_sse_preserves_reorder_removal_and_private_playback(tmp_path):
     app = create_app(tmp_path, version='test')
     room, store = app.state.room, app.state.store
@@ -1461,9 +1570,10 @@ def test_search_cover_is_immediate_persistent_and_replaced_by_local_artwork(tmp_
         entry = client.post('/v1/room/entries', json=dict(url=URL)).json()['entries'][-1]
         assert entry['poster'] == expected and entry['title'] == 'Known song'
         (tmp_path/entry['job_id']/'poster.jpg').write_bytes(b'cover')
+        cover_hash = hashlib.sha256(b'cover').hexdigest()
         app.state.store.update(entry['job_id'], status='completed', result=dict(artifacts=dict(
-            poster=dict(path='poster.jpg', bytes=5, sha256='local'))))
-        assert client.get('/v1/room').json()['entries'][-1]['poster'] == f"/v1/jobs/{entry['job_id']}/artifacts/poster?v=local"
+            poster=dict(path='poster.jpg', bytes=5, sha256=cover_hash))))
+        assert client.get('/v1/room').json()['entries'][-1]['poster'] == f"/v1/jobs/{entry['job_id']}/artifacts/poster?v={cover_hash}"
 
 
 @pytest.mark.parametrize('recreate', ['force', 'version', 'evicted'])

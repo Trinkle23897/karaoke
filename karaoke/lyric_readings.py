@@ -5,6 +5,7 @@ import json
 import re
 import time
 import unicodedata
+from collections import defaultdict
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
 from typing import Any
@@ -43,9 +44,22 @@ def separate_inline_readings(lines, evidence):
             cursor = match.end()
         parts.append(line[cursor:])
         cleaned.append(''.join(parts))
-        if spans:
-            annotations.append(dict(text=cleaned[-1], source_text=line, spans=spans))
-    return cleaned, annotations
+        annotations.append(dict(text=cleaned[-1], source_text=line, spans=spans))
+    # An unannotated repeat still occupies its place in the source.
+    annotated = {row['text'] for row in annotations if row['spans']}
+    return cleaned, [row for row in annotations if row['text'] in annotated]
+
+
+def _inline_by_line(lines, annotations):
+    positions, readings = defaultdict(list), defaultdict(list)
+    for index, text in enumerate(lines):
+        positions[text].append(index)
+    for row in annotations:
+        readings[row['text']].append(row)
+    # Expanded choruses and older, sparse evidence can be ambiguous. In that
+    # case leave the independently matched page or recording untouched.
+    return [dict(row, line=index) for text, rows in readings.items() if len(rows) == len(positions[text])
+            for index, row in zip(positions[text], rows) if row['spans']]
 
 
 class ReadingPage(HTMLParser):
@@ -214,12 +228,11 @@ def prepare_readings(lines, source_url, cache, language='Japanese'):
         try:
             lyrics = json.loads((cache.root/'lyrics.json').read_text())
             if lyrics.get('source_url') == source_url:
-                inline = lyrics.get('provenance', {}).get('lyric_lookup', {}).get('inline_readings', [])
+                inline = _inline_by_line(lines, lyrics.get('provenance', {}).get('lyric_lookup', {}).get('inline_readings', []))
         except (OSError, ValueError):
             pass
         if inline:
             identity['inline_readings'] = inline
-    if language == 'Japanese':
         identity['parser_sha256'] = hashlib.sha256(inspect.getsource(ReadingPage).encode()).hexdigest()
     if language == 'Cantonese':
         from importlib.metadata import PackageNotFoundError, version
@@ -262,11 +275,11 @@ def prepare_readings(lines, source_url, cache, language='Japanese'):
     except Exception as error:
         packet['error'] = lyric_request_error(error)
     if inline:
-        supplied = {row['text']: row['spans'] for row in inline}
         if not packet['lines']:
             packet['lines'] = [dict(text=text, spans=[]) for text in lines]
-        for row in packet['lines']:
-            additions = supplied.get(row['text'], [])
+        for annotation in inline:
+            row = packet['lines'][annotation['line']]
+            additions = annotation['spans']
             row['spans'] = sorted([*additions, *(s for s in row['spans'] if not any(
                 s['first'] < a['stop'] and a['first'] < s['stop'] for a in additions))], key=lambda s:s['first'])
         if any(row['spans'] for row in packet['lines']):

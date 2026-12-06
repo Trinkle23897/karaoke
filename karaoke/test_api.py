@@ -88,18 +88,53 @@ def finished(client, job_id):
 
 
 def test_parallel_workers_share_periodic_budget_scan_and_recheck_pressure(tmp_path,monkeypatch):
+    import asyncio
+
     from karaoke.api import Worker
     worker=Worker(Store(tmp_path),concurrency=8)
-    stamp=[10.]
-    monkeypatch.setattr('karaoke.api.time.monotonic',lambda:stamp[0])
     scan=Mock(side_effect=[True,False,True])
     monkeypatch.setattr(worker.store.cache,'enforce',scan)
-    assert all(worker.check_budget() for _ in range(8))
-    assert scan.call_count==1
-    stamp[0]+=1.1
-    assert not worker.check_budget()  # Newly observed pressure still stops work.
-    assert worker.check_budget()  # A completed job may have released its files.
-    assert scan.call_count==3
+    async def check():
+        assert all(await asyncio.gather(*(worker.check_budget() for _ in range(8))))
+        assert scan.call_count==1
+        worker.budget_checked_at -= 1.1
+        assert not await worker.check_budget()
+        assert await worker.check_budget()  # Another job may have released its files.
+        assert scan.call_count==3
+    asyncio.run(check())
+
+
+def test_budget_scan_leaves_loop_free_and_rechecks_new_work_before_deleting(tmp_path, monkeypatch):
+    import asyncio
+
+    from karaoke.api import Worker
+    store = Store(tmp_path, cache_limit_bytes=1)
+    worker = Worker(store)
+    job = cache_fixture(store, '1', restorable=True)
+    scan = store.cache.inventory
+    release = threading.Event()
+
+    async def check():
+        loop = asyncio.get_running_loop()
+        measured = asyncio.Event()
+        def delayed_scan():
+            result = scan()
+            if not release.is_set():
+                loop.call_soon_threadsafe(measured.set)
+                assert release.wait(3)
+            return result
+        monkeypatch.setattr(store.cache, 'inventory', delayed_scan)
+        pending = asyncio.create_task(worker.check_budget())
+        try:
+            await asyncio.wait_for(measured.wait(), 3)
+            store.update(job['id'], status='running')
+        finally:
+            release.set()
+        assert not await pending
+
+    asyncio.run(check())
+    assert (tmp_path/job['id']/'mv.mp4').exists()
+    assert store.cache.stats['protected_bytes'] == store.cache.stats['used_bytes'] > 0
 
 
 @pytest.mark.parametrize('bad_state', ['{', '[]', 'true', 'NaN', '-1'])
@@ -293,7 +328,7 @@ def test_playback_windows_preserve_channels_gain_and_boundaries_and_release_leas
     from karaoke.exact_stems import compact_playback_audio
     app = create_app(tmp_path, version='test')
     store = app.state.store
-    job, _ = store.create(JobRequest(url=URL), 'test')
+    job = cache_fixture(store, '1', restorable=True)
     folder = tmp_path/job['id']
     samples = np.random.default_rng(7).uniform(-.7, .7, (rate*9, 2))
     artifacts: dict[str, Any] = {}
@@ -301,7 +336,7 @@ def test_playback_windows_preserve_channels_gain_and_boundaries_and_release_leas
     for i, name in enumerate(names):
         path = folder/f'{name}.wav'
         sf.write(path, samples/(i+1), rate, subtype='DOUBLE')
-        artifacts[name] = dict(path=path.name, bytes=path.stat().st_size)
+        artifacts[name] = dict(path=path.name, bytes=path.stat().st_size, sha256=file_hash(path))
     result: dict[str, Any] = dict(artifacts=artifacts, shared_preview_gain=.6)
     if compact:
         result = compact_playback_audio(folder, result)
@@ -310,6 +345,8 @@ def test_playback_windows_preserve_channels_gain_and_boundaries_and_release_leas
         assert verify_stems({key: folder/value['path'] for key, value in result['artifacts'].items()},
                             9, storage=result['audio_storage'])['frames'] == rate*9
         artifacts = result['artifacts']
+    result['duration_seconds'] = 9
+    artifacts.update({key:job['result']['artifacts'][key] for key in ('mv','subtitles')})
     store.update(job['id'], status='completed', result=result, last_accessed_at='2000-01-01T00:00:00Z')
     # Do not start the worker: only exercise the existing completed artifacts.
     client = TestClient(app)
@@ -382,7 +419,7 @@ def test_two_track_export_preserves_the_mix_and_streams_only_two_tracks(tmp_path
     from karaoke.tools.soak import verify_stems
     app = create_app(tmp_path)
     store = app.state.store
-    job, _ = store.create(JobRequest(url=URL), 'old-audio')
+    job = cache_fixture(store, '1', restorable=True)
     folder = tmp_path/job['id']
     waves = np.random.default_rng(4).uniform(-.2, .2, (3, rate*9, channels))
     artifacts = {}
@@ -404,6 +441,8 @@ def test_two_track_export_preserves_the_mix_and_streams_only_two_tracks(tmp_path
     for key, wave in zip(('accompaniment', 'lead_vocals'), expected):
         actual = sf.read(paths[key], always_2d=True)[0]
         np.testing.assert_allclose(actual, wave, rtol=0, atol=2**-23)
+    result['duration_seconds'] = 9
+    result['artifacts'].update({key:job['result']['artifacts'][key] for key in ('mv','subtitles')})
     store.update(job['id'], status='completed', result=result)
     client = TestClient(app)
     url = f'/v1/jobs/{job["id"]}/playback'
@@ -8269,6 +8308,26 @@ def test_quoted_inline_reading_needs_published_pair_and_survives_rendering(tmp_p
         assert rows[0]['spans'][0]['url'] == 'https://utaten.com/lyric/example/'
 
 
+def test_repeated_inline_readings_preserve_each_occurrence_and_unannotated_gaps(tmp_path, monkeypatch):
+    from karaoke import lyric_readings as readings
+    from karaoke.stage_cache import StageCache
+    monkeypatch.setattr(readings, 'read_page', lambda url: '')
+    evidence = [dict(url='https://example.com', pairs=[dict(text='明日', reading=r) for r in ('あす', 'あした')])]
+    lines, inline = readings.separate_inline_readings(
+        ['明日(あす)に歌おう', '明日に歌おう', '明日(あした)に歌おう'], evidence)
+    (tmp_path/'lyrics.json').write_text(json.dumps(dict(source_url=URL, provenance=dict(
+        lyric_lookup=dict(inline_readings=inline)))))
+    cache = StageCache(tmp_path)
+    path = readings.prepare_readings(lines, URL, cache)
+    rows, _ = readings.load_readings(path, [dict(text=t) for t in lines])
+    assert [[s['reading'] for s in row['spans']] for row in rows] == [['あす'], [], ['あした']]
+    # When a repeat was expanded we cannot identify which copy has which reading.
+    expanded = [*lines, lines[0]]
+    path = readings.prepare_readings(expanded, URL, cache)
+    rows, _ = readings.load_readings(path, [dict(text=t) for t in expanded])
+    assert not any(row['spans'] for row in rows)
+
+
 def test_inline_reading_offsets_and_unconfirmed_responses_remain_intact():
     from karaoke.lyric_readings import separate_inline_readings
     text = '《明日の景色》（あす）と「帰る場所」(ふるさと)へ（またね）'
@@ -10655,9 +10714,21 @@ def test_video_restore_reuses_job_and_recovers_from_failure(tmp_path, initial):
         assert entry['job_id'] == job['id']
         failed = finished(client, job['id'])
         assert failed['status'] == 'failed' and failed['restore_video']
+        assert failed['playable'] == (initial == 'completed')
+        current = client.get('/v1/room').json()['entries'][0]
         assert not (folder/target).exists()
         if initial == 'completed':
+            assert current['status'] == 'completed' and current['video_refresh_error'] == failed['error']
+            assert client.get(current['artifacts']['mv']).status_code == 200
             assert file_hash(folder/'mv.mp4') == job['result']['artifacts']['mv']['sha256']
+            store.cache.acquire(job['id'])
+            try:
+                assert client.post('/v1/room/commands', json=dict(action='retry', entry_id=entry['id'])).status_code == 409
+            finally:
+                store.cache.release(job['id'])
+        else:
+            assert current['status'] == 'failed' and not current['video_refresh_error']
+            assert client.get(current['artifacts']['mv']).status_code == 410
         assert can_restore_video(folder, store.read(job['id'])['result'])
         def restored_download(folder):
             return [sys.executable, '-c', '''import hashlib,json,pathlib,sys
@@ -10672,6 +10743,7 @@ result['artifacts']['mv'].update(path=sys.argv[2],bytes=8,sha256=hashlib.sha256(
         assert finished(client, job['id'])['status'] == 'completed'
         assert not store.read(job['id'])['restore_video']
         ready = client.get('/v1/room').json()['entries'][0]
+        assert ready['status'] == 'completed' and not ready['video_refresh_error']
         assert ready['id'] == entry['id'] and ready['playback_version'] == entry['playback_version']
         assert client.get(ready['artifacts']['mv']).content == b'restored'
         if initial == 'completed':
@@ -11866,12 +11938,12 @@ def test_media_access_does_not_block_health(tmp_path, monkeypatch, access_error,
 
     import soundfile as sf
     app = create_app(tmp_path, version='test')
-    job = cache_fixture(app.state.store, '1')
+    job = cache_fixture(app.state.store, '1', restorable=True)
     if media_kind == 'audio':
         for name in ('accompaniment', 'lead_vocals'):
             path = tmp_path/job['id']/f'{name}.flac'
             sf.write(path, np.zeros((100, 2)), 16000)
-            job['result']['artifacts'][name] = dict(path=path.name, bytes=path.stat().st_size)
+            job['result']['artifacts'][name] = dict(path=path.name, bytes=path.stat().st_size, sha256=file_hash(path))
         app.state.store.update(job['id'], result=job['result'])
     entered, release = threading.Event(), threading.Event()
     touch = app.state.store.touch
@@ -11951,7 +12023,7 @@ def test_playback_cache_reuses_audio_but_rechecks_source_and_gain(tmp_path, monk
     from karaoke.api import playback_window_bytes
     app = create_app(tmp_path, version='test')
     store = app.state.store
-    job = cache_fixture(store, '1')
+    job = cache_fixture(store, '1', restorable=True)
     paths = []
     for name in ('accompaniment', 'lead_vocals'):
         path = tmp_path/job['id']/f'{name}.flac'
@@ -12011,11 +12083,11 @@ def test_audio_encoding_does_not_starve_video_streams(tmp_path, monkeypatch):
 
     from karaoke.api import playback_window_bytes
     app = create_app(tmp_path, version='test')
-    job = cache_fixture(app.state.store, '1')
+    job = cache_fixture(app.state.store, '1', restorable=True)
     for name in ('accompaniment', 'lead_vocals'):
         path = tmp_path/job['id']/f'{name}.wav'
         sf.write(path, np.zeros((100, 2)), 16000)
-        job['result']['artifacts'][name] = dict(path=path.name, bytes=path.stat().st_size)
+        job['result']['artifacts'][name] = dict(path=path.name, bytes=path.stat().st_size, sha256=file_hash(path))
     app.state.store.update(job['id'], result=job['result'])
     entered, release = threading.Event(), threading.Event()
 
@@ -12055,11 +12127,11 @@ def test_playback_burst_is_bounded_and_disconnect_keeps_running_reads_protected(
     from karaoke.api import playback_window_bytes
     app = create_app(tmp_path, version='test')
     store = app.state.store
-    job = cache_fixture(store, '1')
+    job = cache_fixture(store, '1', restorable=True)
     for name in ('accompaniment', 'lead_vocals'):
         path = tmp_path/job['id']/f'{name}.flac'
         sf.write(path, np.zeros((16000*8*16, 2)), 16000)
-        job['result']['artifacts'][name] = dict(path=path.name, bytes=path.stat().st_size)
+        job['result']['artifacts'][name] = dict(path=path.name, bytes=path.stat().st_size, sha256=file_hash(path))
     store.update(job['id'], result=job['result'])
     entered, release = threading.Event(), threading.Event()
     calls = []
@@ -12317,7 +12389,7 @@ def test_low_free_disk_blocks_processing_without_evicting_the_playlist(tmp_path,
     app = create_app(tmp_path, worker_command=must_not_start, version='test')
     if unlimited:
         app.state.store.cache.set_limit(None)
-    pinned = cache_fixture(app.state.store,'1')
+    pinned = cache_fixture(app.state.store,'1', restorable=True)
     with TestClient(app) as client:
         client.post('/v1/room/entries',json={'job_id':pinned['id']})
         with patch('karaoke.cache.shutil.disk_usage', return_value=SimpleNamespace(free=GIB//2)):

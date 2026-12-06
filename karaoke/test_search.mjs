@@ -71,11 +71,17 @@ test('queued feedback follows source identity and room order, including unprepar
   assert.equal(queuePosition({job_id:'job'},queue),2);
   for (const url of ['https://youtu.be/abcdefghijk?t=20', 'https://m.youtube.com/watch?v=abcdefghijk&list=album',
     'https://music.youtube.com/watch?v=abcdefghijk', 'https://www.youtube.com/shorts/abcdefghijk',
-    'https://www.youtube.com/live/abcdefghijk',
+    'https://www.youtube.com/live/abcdefghijk', 'https://youtu.be/abcdefghijk/',
+    'https://www.youtube.com/shorts/abcdefghijk?v=12345678901',
     'https://www.youtube.com/embed/abcdefghijk']) {
     assert.equal(queuePosition({url},queue),2);
   }
   assert.equal(queuePosition({url:'https://youtube.com.attacker.test/watch?v=abcdefghijk'},queue),0);
+  for (const url of ['https://www.youtube.com/playlist?v=abcdefghijk', 'https://www.youtu.be/abcdefghijk',
+    'https://youtube.com:8000/watch?v=abcdefghijk', 'https://user@youtube.com/watch?v=abcdefghijk']) {
+    assert.equal(queuePosition({url}, queue), 0);
+  }
+  assert.match(previewURL({url:'https://www.youtube.com/live/abcdefghijk?v=12345678901'}, ''), /\/embed\/abcdefghijk\?/);
   assert.equal(queuePosition({title:song.title},queue),0);
   assert.equal(queuePosition(song,[...queue, song]),2);
   assert.equal(queueKey(song),queueKey({...song, title:'Different title'}));
@@ -271,15 +277,18 @@ test('local matches appear only after completion and disappear on eviction or re
   assert.equal(snapshots.at(-1).local.results.length, 1);
   assert.equal(snapshots.at(-1).songs.error, '暂时不可用');
   assert.equal(snapshots.at(-1).local.results[0].status, 'completed');
-  const restored = createVideoSearch(() => {}, () => assert.fail('Completed search should not refetch'), query => searchLibrary(library, query));
+  let matches;
+  const restored = createVideoSearch(data => { matches = data.local.results; },
+    () => assert.fail('Completed search should not refetch'), query => searchLibrary(library, query));
+  assert.deepEqual(search.snapshot().providers.local.results, []);
   library[0].poster = '/new-poster.jpg';
   assert.equal(restored.restore(search.snapshot()), true);
-  assert.equal(restored.snapshot().providers.local.results[0].thumbnail, '/new-poster.jpg');
+  assert.equal(matches[0].thumbnail, '/new-poster.jpg');
   library[0].status = 'evicted';
   search.refreshLocal();
   assert.deepEqual(snapshots.at(-1).local.results, []);
   assert.equal(restored.restore(restored.snapshot()), true);
-  assert.deepEqual(restored.snapshot().providers.local.results, []);
+  assert.deepEqual(matches, []);
   search.cancel();
   const count = snapshots.length;
   search.refreshLocal();
@@ -296,20 +305,18 @@ test('local matches and online pages remain independent, including the same reco
   ];
   const later = [{url:'later-page', title:'Another First Love'}];
   const pages = [{results:remote, next_cursor:'next'}, {results:later}];
-  const search = createVideoSearch(() => {}, async () => ({ok:true, json:async () => pages.shift()}),
+  let providers;
+  const search = createVideoSearch(data => { providers = data; }, async () => ({ok:true, json:async () => pages.shift()}),
     query => searchLibrary(library, query));
   await search.search('first love', 'songs');
-  let {providers} = search.snapshot();
   assert.deepEqual(providers.local.results, searchLibrary(library, 'first love'));
   assert.deepEqual(providers.songs.results, remote);
   assert.equal(providers.songs.nextCursor, 'next');
   await search.loadMore();
-  ({providers} = search.snapshot());
   assert.deepEqual(providers.songs.results, [...remote, ...later]);
   assert.equal(providers.local.results.length, 1);
   library = [];
   search.refreshLocal();
-  ({providers} = search.snapshot());
   assert.deepEqual(providers.local.results, []);
   assert.deepEqual(providers.songs.results, [...remote, ...later]);
 });

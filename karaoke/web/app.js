@@ -23,7 +23,7 @@ let library = [], filter = 'all', view = 'library', clockOffset = 0, readySent =
 let indexedEntries, indexedLibrary, renderedLibrary, libraryById = new Map(), libraryBySource = new Map(), positionInQueue = queuePositions([]);
 let toastTimer, librarySignature = '', queueSignature = '', historySignature = '', discoverySignature = '';
 let queueTab = 'upcoming';
-let libraryPage = 1;
+let libraryPage = 1, pendingScroll = null;
 let queuePage = 1, historyPage = 1, indexedHistory, recentHistory = [];
 let pitchRequest = Promise.resolve();
 let searchTimer, searchQuery = '', searchSongs = [], previewSong = null, skipping = false, composing = false;
@@ -35,7 +35,7 @@ const lyricObserver = new IntersectionObserver(entries => {
 });
 const navigation = createViewHistory(history, () => ({query:$('song-input').value, title:$('title-input').value,
   filter, view, queueTab, libraryPage, queuePage, historyPage, historyQuery:$('history-query').value,
-  videoSource, searchOrder, catalogueSelection, search:videoSearch.snapshot(), scroll:scrollY}), restoreView);
+  videoSource, searchOrder, catalogueSelection, search:videoSearch.snapshot(), scroll:pendingScroll ?? scrollY}), restoreView);
 const current = () => playback.entry;
 const playingHere = () => tabs.owns() && player.unlocked && playback.state.playing;
 const playingEntryId = () => playingHere() && current()?.status === 'completed' ? current().id : '';
@@ -172,7 +172,7 @@ function switchView(next, {scroll = true} = {}) {
     button.classList.toggle('selected', button.dataset.view === view);
     button.setAttribute('aria-current', button.dataset.view === view ? 'page' : 'false');
   });
-  if (scroll) window.scrollTo(0, 0);
+  if (scroll) { pendingScroll = null; window.scrollTo(0, 0); }
   navigation.save();
 }
 
@@ -195,7 +195,15 @@ function restoreView(saved) {
   renderLibrary();
   videoSearch.restore(saved.search);
   switchView(saved.view || 'library', {scroll:false});
-  requestAnimationFrame(() => window.scrollTo(0, saved.scroll || 0));
+  pendingScroll = saved.scroll || 0;
+  restoreScroll();
+}
+
+function restoreScroll() {
+  // On reload the first room snapshot supplies the rows that give the page its height.
+  if (pendingScroll === null || !receivedRoom || document.hidden) return;
+  window.scrollTo(0, pendingScroll);
+  pendingScroll = null;
 }
 
 function renderLibrary() {
@@ -206,7 +214,8 @@ function renderLibrary() {
   const artist = videoSource === 'artist' ? catalogueSelection?.title || searchSnapshot?.artist?.metadata?.title : '';
   const search = (artist || (isURL ? '' : query)).toLocaleLowerCase();
   const songs = artist ? artistLibrarySongs(library, artist, searchSnapshot?.artist?.results) : librarySongs(library, search ? 'all' : filter, search);
-  const page = paginateSongs(songs, libraryPage);
+  const local = searchQuery && videoSource === 'local';
+  const page = paginateSongs(local ? orderResults(songs, searchOrder) : songs, libraryPage);
   if (receivedRoom) libraryPage = page.page;
   const preparedView = filter === 'all' && !search;
   $('library-count').textContent = `${songs.length} 首`;
@@ -217,21 +226,21 @@ function renderLibrary() {
     const count = button.querySelector('span');
     if (count) count.textContent = librarySongs(library, button.dataset.filter).length;
   });
-  $('local-library').hidden = Boolean((searchQuery && !['songs','artists','artist'].includes(videoSource)) || (search && !songs.length));
-  document.querySelector('#local-library .filters').hidden = Boolean(search);
-  document.querySelectorAll('.library-pagination').forEach(nav => {
-    nav.hidden = page.pages < 2;
-    const select = nav.querySelector('select');
-    if (select.options.length !== page.pages)
-      select.innerHTML = Array.from({length:page.pages}, (_, i) => `<option value="${i+1}">${i+1} / ${page.pages}</option>`).join('');
-    select.value = String(page.page);
-    nav.querySelector('[data-library-step="-1"]').disabled = page.page === 1;
-    nav.querySelector('[data-library-step="1"]').disabled = page.page === page.pages;
-  });
+  // Local search groups sorting with pagination. Combined search shows local matches first.
+  const section = $('local-library'), next = $(local ? 'search-list' : 'video-results');
+  if (section.nextElementSibling !== next) {
+    next.before(section);
+    $('library-heading').hidden = Boolean(local);
+    if (local) $('library-count').before($('search-order-label'));
+    else document.querySelector('.search-controls').append($('search-order-label'));
+  }
+  section.hidden = Boolean((searchQuery && ['youtube','album'].includes(videoSource)) || (search && !songs.length));
+  section.querySelector('.filters').hidden = Boolean(search);
+  section.querySelectorAll('.library-pagination').forEach(nav => renderPagination(nav, page));
   const signature = JSON.stringify([page.songs, page.page, filter, query]);
   if (signature !== librarySignature) {
     librarySignature = signature;
-    $('song-grid').innerHTML = page.songs.map((song, index) => songRow({...song, provider:'local', thumbnail:song.poster, uploader:song.artist}, page.offset+index, {inLibrary:true, local:true})).join('');
+    $('song-grid').innerHTML = page.songs.map((song, index) => songRow({...song, provider:'local', thumbnail:song.poster, uploader:song.artist}, page.offset+index, {local:true})).join('');
   }
   $('search-empty').hidden = songs.length > 0;
   $('search-empty').querySelector('h3').textContent = preparedView ? '还没有可以直接唱的歌' : '这里还没有歌曲';
@@ -262,7 +271,8 @@ function renderVideoResults(providers, mode = videoSource) {
   const info = providers[videoSource];
   if (!info) return;
   const artists = videoSource === 'artists', album = videoSource === 'album', catalogue = album || videoSource === 'artist';
-  const results = info.results.map(song => {
+  const local = mode === 'local';
+  const results = local ? info.results : info.results.map(song => {
     const cached = libraryBySource.get(queueKey(song));
     if (!cached) return song;
     const {status, lyrics_need_review, lyrics_unavailable} = cached;
@@ -273,7 +283,9 @@ function renderVideoResults(providers, mode = videoSource) {
   $('clear-search').textContent = catalogue || (artists && providers.artist?.selection) ? '返回上一级' : '返回本地曲库';
   const popularityAvailable = results.some(song => playCount(song.views) !== null);
   if (searchOrder === 'popular' && !popularityAvailable) searchOrder = 'relevance';
-  searchSongs = orderResults(results, album && searchOrder === 'relevance' ? 'album' : searchOrder);
+  searchSongs = local ? [] : orderResults(results, album && searchOrder === 'relevance' ? 'album' : searchOrder);
+  $('search-list').hidden = local;
+  $('search-status').hidden = local && results.length > 0;
   $('search-order').value = searchOrder;
   $('search-order').querySelector('[value="popular"]').disabled = !popularityAvailable;
   $('search-order').querySelector('[value="relevance"]').textContent = album ? '专辑顺序' : '默认排序';
@@ -291,9 +303,9 @@ function renderVideoResults(providers, mode = videoSource) {
   const otherArtists = !album && (providers.artists?.results.length > 1 || providers.artists?.nextCursor);
   if (catalogue) $('artist-summary').innerHTML = `${metadata.thumbnail ? `<img src="${escape(metadata.thumbnail)}" alt="" referrerpolicy="no-referrer">` : ''}<div><p>${escape(metadata.monthly_listeners || metadata.artist || (album ? '专辑曲目' : catalogueHeading))} · YouTube Music</p>${otherArtists ? '<button class="text-button" data-other-artists>其他歌手 →</button>' : ''}</div>`;
   renderSearchMore(info);
-  const videos = videoSource === 'youtube', local = videoSource === 'local';
-  $('search-list').className = artists ? '' : `search-list${videos ? ' video-list' : local ? ' local-list' : ''}`;
-  $('search-list').classList.toggle('has-albums', !videos && !local && searchSongs.some(song => song.album));
+  const videos = videoSource === 'youtube';
+  $('search-list').className = artists ? '' : `search-list${videos ? ' video-list' : ''}`;
+  $('search-list').classList.toggle('has-albums', !videos && searchSongs.some(song => song.album));
   $('search-list').setAttribute('role', artists ? 'group' : 'table');
   $('search-list').setAttribute('aria-label', artists ? '歌手列表' : videos ? '视频列表' : '歌曲列表');
   $('music-columns').hidden = artists || !searchSongs.length;
@@ -303,7 +315,7 @@ function renderVideoResults(providers, mode = videoSource) {
   $('video-grid').className = artists ? 'artist-grid' : 'music-list';
   if (artists) $('video-grid').removeAttribute('role');
   else $('video-grid').setAttribute('role', 'rowgroup');
-  updateSearchRows({artists, videos, local});
+  updateSearchRows({artists, videos});
   document.querySelectorAll('[data-video-source]').forEach(button => {
     const selected = button.dataset.videoSource === (album ? 'songs' : catalogue ? 'artists' : videoSource);
     button.classList.toggle('selected', selected);
@@ -319,14 +331,14 @@ function lyricNote(song) {
   return `<span class="lyric-status" title="${escape(title)}">${text}</span>`;
 }
 
-function songRow(song, index, {artists = false, videos = false, local = false, inLibrary = false} = {}) {
+function songRow(song, index, {artists = false, videos = false, local = false} = {}) {
   const thumbnail = song.thumbnail ? `<img src="${escape(song.thumbnail)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<span class="music-initial">${escape(song.title.slice(0,1))}</span>`;
   if (artists) return `<button class="artist-card" data-artist-result="${index}">${thumbnail}<strong>${escape(song.title)}</strong><span>热门歌曲 ${icon('arrow')}</span></button>`;
   const playable = !song.kind || song.kind === 'song';
   const catalogueAction = ['artist','album'].includes(song.kind) ? `data-catalogue="${index}"` : '';
-  const open = playable ? (inLibrary ? `data-preview-song="${escape(song.id)}"` : `data-preview="${index}"`) : catalogueAction || `href="${escape(song.url)}" target="_blank" rel="noopener noreferrer"`;
+  const open = playable ? (local ? `data-preview-song="${escape(song.id)}"` : `data-preview="${index}"`) : catalogueAction || `href="${escape(song.url)}" target="_blank" rel="noopener noreferrer"`;
   const tag = playable || catalogueAction ? 'button' : 'a';
-  const action = playable ? `<button class="music-add" ${inLibrary ? `data-song="${escape(song.id)}"` : `data-add-video="${index}"`} aria-label="点歌：${escape(song.title)}">${icon('plus')}<span>点歌</span></button>` :
+  const action = playable ? `<button class="music-add" ${local ? `data-song="${escape(song.id)}"` : `data-add-video="${index}"`} aria-label="点歌：${escape(song.title)}">${icon('plus')}<span>点歌</span></button>` :
     `<${tag} class="music-add" ${open}>${song.kind === 'album' ? '查看专辑' : catalogueAction ? '查看歌曲' : '打开'} ${icon('arrow')}</${tag}>`;
   const performers = local ? songArtists(song) : song.artists || [];
   const credits = performers.length ? performers.map(a => local ? `<button data-search-artist="${escape(a.name)}">${escape(a.name)}</button>` : a.id ? `<button data-artist-id="${escape(a.id)}" data-artist-name="${escape(a.name)}">${escape(a.name)}</button>` : escape(a.name)).join(' · ') : escape(song.uploader || '—');
@@ -335,7 +347,7 @@ function songRow(song, index, {artists = false, videos = false, local = false, i
   const kind = song.kind === 'album' ? '专辑' : song.kind === 'artist' ? '歌手' : song.version || '';
   const lyric = local ? lyricNote(song) : playable ? `<span class="lyric-status" data-lyric-url="${escape(song.url)}"></span>` : '';
   const meta = kind || lyric ? `<div class="music-meta">${kind ? `<span${song.kind === 'album' ? ' class="music-kind"' : ''}>${escape(kind)}</span>` : ''}${lyric}</div>` : '';
-  return `<article class="music-row" ${inLibrary ? `data-card="${escape(song.id)}"` : `data-result="${index}"`} role="row"><span class="music-rank" role="cell">${String(index+1).padStart(2,'0')}</span>
+  return `<article class="music-row" ${local ? `data-card="${escape(song.id)}"` : `data-result="${index}"`} role="row"><span class="music-rank" role="cell">${String(index+1).padStart(2,'0')}</span>
     <div class="music-song" role="cell"><${tag} class="music-cover" ${open} aria-label="${playable ? '预览' : '打开'}：${escape(song.title)}">${thumbnail}<span>${icon(playable ? 'play' : 'arrow')}</span></${tag}>
       <div class="music-title"><h3><${tag} ${open} title="${escape(song.title)}"><span class="music-name">${escape(song.title)}</span><span class="music-compact-artist"><span>${artistText}</span>${kind ? `<small>${escape(kind)}</small>` : ''}${plays !== null && !local ? `<span class="music-compact-plays" aria-label="播放量 ${plays}">${plays}次</span>` : ''}${song.duration ? `<span class="music-compact-duration" aria-label="时长 ${time(song.duration)}">${time(song.duration)}</span>` : ''}</span></${tag}></h3>${meta}</div></div>
     <div class="music-credits" role="cell" title="${artistText}">${credits}</div>
@@ -343,7 +355,7 @@ function songRow(song, index, {artists = false, videos = false, local = false, i
     <div class="music-facts"><div class="music-plays${plays === null ? ' is-empty' : ''}" role="cell">${plays !== null ? `${plays}<small>播放</small>` : '—'}</div>
     <div class="music-duration${!song.duration ? ' is-empty' : ''}" role="cell">${song.duration ? time(song.duration) : '—'}</div></div>
     <div class="music-actions" role="cell">${action}</div>
-    <div class="music-alternative" role="cell">${(local || song.provider === 'youtube_music') && playable ? `<button class="find-mv" ${inLibrary ? `data-find-mv-song="${escape(song.id)}"` : `data-find-mv="${index}"`} aria-label="找 MV：${escape(song.title)}"><span class="find-mv-prefix">找 </span>MV</button>` : videos ? `<a class="find-mv" href="${escape(song.url)}" target="_blank" rel="noopener noreferrer" aria-label="在 YouTube 打开"><span class="find-mv-prefix">YouTube </span>↗</a>` : ''}</div></article>`;
+    <div class="music-alternative" role="cell">${(local || song.provider === 'youtube_music') && playable ? `<button class="find-mv" ${local ? `data-find-mv-song="${escape(song.id)}"` : `data-find-mv="${index}"`} aria-label="找 MV：${escape(song.title)}"><span class="find-mv-prefix">找 </span>MV</button>` : videos ? `<a class="find-mv" href="${escape(song.url)}" target="_blank" rel="noopener noreferrer" aria-label="在 YouTube 打开"><span class="find-mv-prefix">YouTube </span>↗</a>` : ''}</div></article>`;
 }
 
 function updateSearchRows(options) {
@@ -359,7 +371,7 @@ function updateSearchRows(options) {
     occurrences.set(source, occurrence+1);
     const key = `${source}:${occurrence}`;
     const content = JSON.stringify([song.provider, song.kind, song.title, song.thumbnail, song.uploader, song.artists,
-      song.version, song.album, song.views, song.duration, options.local && song.lyrics_need_review]);
+      song.version, song.album, song.views, song.duration]);
     let node = existing.get(key);
     existing.delete(key);
     if (node && node.searchContent !== content) { node.remove(); node = null; }
@@ -433,6 +445,7 @@ function openCatalogue(item) {
 
 function changeSearchMode(mode, query) {
   navigation.push();
+  libraryPage = 1;
   if (query !== undefined) $('song-input').value = query;
   videoSource = mode; searchOrder = 'relevance'; catalogueSelection = null;
   switchView('library');
@@ -508,8 +521,10 @@ async function addVideo(song, {title, repeat = false} = {}) {
   try {
     const cached = libraryBySource.get(key);
     const previous = new Set(state.entries.map(entry => entry.id));
-    const updated = await request('/v1/room/entries', {if_absent:!repeat, source_thumbnail:song.thumbnail, ...(cached?.job_id ? {job_id:cached.job_id} :
-      {url:song.url, ...(title !== undefined ? {title} : {source_title:song.title})})});
+    // A pasted link (with or without a title) must reach the server's URL and input checks.
+    const source = title !== undefined ? {url:song.url, title} :
+      cached?.job_id ? {job_id:cached.job_id} : {url:song.url, source_title:song.title};
+    const updated = await request('/v1/room/entries', {if_absent:!repeat, source_thumbnail:song.thumbnail, ...source});
     acceptState(updated);
     if ($('video-preview').open) $('video-preview').close();
     const added = updated.entries.find(entry => !previous.has(entry.id) && queueKey(entry) === key);
@@ -681,9 +696,7 @@ function updatePreparationSlots(container, songs) {
   }
 }
 
-function renderQueuePage(kind, page) {
-  const nav = $(`${kind}-pagination`);
-  $(`${kind}-list`).style.setProperty('--queue-number-width', `${Math.max(2, String(page.offset + page.songs.length).length)}ch`);
+function renderPagination(nav, page) {
   nav.hidden = page.pages < 2;
   const select = nav.querySelector('select');
   if (select.options.length !== page.pages)
@@ -691,6 +704,11 @@ function renderQueuePage(kind, page) {
   select.value = String(page.page);
   nav.querySelector('[data-page-step="-1"]').disabled = page.page === 1;
   nav.querySelector('[data-page-step="1"]').disabled = page.page === page.pages;
+}
+
+function renderQueuePage(kind, page) {
+  $(`${kind}-list`).style.setProperty('--queue-number-width', `${Math.max(2, String(page.offset + page.songs.length).length)}ch`);
+  renderPagination($(`${kind}-pagination`), page);
 }
 
 function renderQueue() {
@@ -726,10 +744,11 @@ function renderQueue() {
     const active = entry.id === state.current_id || singing;
     const finishing = playback.isFinished(entry.id);
     const retry = preparationRetry(entry);
+    const warning = entry.video_refresh_error ? `<p class="entry-warning" title="${escape(entry.video_refresh_error.message || '')}">MV 更新失败，旧版可唱</p>` : '';
     const status = entry.status === 'running' || !statusText(entry) ? '' : `<span class="entry-status ${entry.status === 'queued' ? 'preparing' : ''}">${escape(statusText(entry))}</span>`;
     return `<article class="queue-entry ${active ? 'current' : ''}" data-entry="${escape(entry.id)}"><span class="entry-number">${singing ? '♫' : String(page.offset+i+1).padStart(2,'0')}</span>
       <button class="entry-cover" data-action="preview" aria-label="${active ? '查看播放' : '预览'}：${escape(entry.title)}">${entry.poster ? `<img class="entry-art" src="${escape(entry.poster)}" alt="" loading="lazy">` : `<span class="entry-art">♪</span>`}</button>
-      <div class="entry-info"><h3 class="entry-title"><button data-action="preview">${escape(entry.title)}</button></h3><div class="song-info-row"><p class="entry-artist">${escape(entry.artist || 'YouTube 视频')}</p>${finishing ? '<span class="entry-status">等待同步移除</span>' : entry.status === 'failed' ? '' : preparationElapsedHTML(entry) || status || lyricNote(entry)}</div>${entry.status === 'running' ? `<div class="preparation-slot">${preparationHTML(entry)}</div>` : entry.status === 'failed' ? `<p class="entry-error">${escape(statusText(entry))}</p>` : ''}</div>
+      <div class="entry-info"><h3 class="entry-title"><button data-action="preview">${escape(entry.title)}</button></h3><div class="song-info-row"><p class="entry-artist">${escape(entry.artist || 'YouTube 视频')}</p>${finishing ? '<span class="entry-status">等待同步移除</span>' : entry.status === 'failed' ? '' : preparationElapsedHTML(entry) || status || lyricNote(entry)}</div>${entry.status === 'running' ? `<div class="preparation-slot">${preparationHTML(entry)}</div>` : entry.status === 'failed' ? `<p class="entry-error">${escape(statusText(entry))}</p>` : warning}</div>
       <div class="entry-tools">${retry && !finishing ? `<button data-action="${retry.action}" aria-label="${retry.label}：${escape(entry.title)}">${icon('restart')}${retry.label}</button>` : ''}<button data-action="top" aria-label="置顶：${escape(entry.title)}" ${!finishing && movable.has(entry.id) ? '' : 'disabled'}>${icon('up')}置顶</button><button data-action="remove" aria-label="移除：${escape(entry.title)}" ${finishing ? 'disabled' : ''}>${icon('trash')}移除</button></div></article>`;
   }).join('');
 }
@@ -814,7 +833,7 @@ function updateCover() {
   const label = skipped ? '唱已跳过的歌 ' : loadError ? '重试加载 ' : state.position > 0 ? '继续唱 ' : '开始唱 ';
   if ($('screen-start').firstChild.textContent !== label) $('screen-start').firstChild.textContent = label;
   const retry = preparationRetry(song);
-  $('screen-retry').toggleAttribute('hidden', !retry || retry.action !== 'retry' || !state.entries.some(e => e.id === song.id));
+  $('screen-retry').toggleAttribute('hidden', !retry || song.status === 'completed' || !state.entries.some(e => e.id === song.id));
 }
 
 let countdownFrame = '';
@@ -966,6 +985,7 @@ function renderState() {
     updatePreparation($('screen-preparation'), current());
     renderQueue(); updateTransport(); renderStorage();
     updateAddButtons();
+    restoreScroll();
   }
   if (!wasReady && state.playing && current()?.status === 'completed') switchView('player');
   if (state.started_at === null || player.anchor === null) updateTime(state.position);
@@ -1014,8 +1034,8 @@ function changeLibraryPage(page) {
   window.scrollTo(0, 0);
   navigation.save();
 }
-document.querySelectorAll('[data-library-step]').forEach(button => button.onclick = () =>
-  changeLibraryPage(libraryPage + Number(button.dataset.libraryStep)));
+document.querySelectorAll('.library-pagination [data-page-step]').forEach(button => button.onclick = () =>
+  changeLibraryPage(libraryPage + Number(button.dataset.pageStep)));
 document.querySelectorAll('.library-pagination select').forEach(select => select.onchange = () =>
   changeLibraryPage(Number(select.value)));
 $('song-input').oninput = () => { if (view !== 'library') switchView('library'); editSearch(); };
@@ -1025,7 +1045,11 @@ $('more-artists').onclick = () => {
   $('song-input').focus({preventScroll:true});
 };
 document.querySelectorAll('[data-video-source]').forEach(button => button.onclick = () => changeSearchMode(button.dataset.videoSource));
-$('search-order').onchange = () => { searchOrder = $('search-order').value; if (searchSnapshot) renderVideoResults(searchSnapshot); };
+$('search-order').onchange = () => {
+  searchOrder = $('search-order').value;
+  if (videoSource === 'local') libraryPage = 1;
+  if (searchSnapshot) renderVideoResults(searchSnapshot);
+};
 $('song-input').oncompositionstart = () => { composing = true; clearVideoSearch(); };
 $('song-input').oncompositionend = () => { composing = false; editSearch(); };
 $('clear-search').onclick = () => {
@@ -1079,7 +1103,7 @@ $('song-grid').onclick = async event => {
   const button = event.target.closest('[data-song]');
   if (!button || button.disabled) return;
   const song = library.find(s => s.id === button.dataset.song);
-  await addVideo(song, {title:song.title});
+  await addVideo(song);
 };
 $('library-view').addEventListener('click', async event => {
   const homeArtist = event.target.closest('[data-home-artist]');
@@ -1236,6 +1260,8 @@ for (const [selector, variable] of [['.topbar', '--header-height'], ['.transport
   new ResizeObserver(([entry]) => document.documentElement.style.setProperty(variable, `${entry.target.getBoundingClientRect().height}px`)).observe(document.querySelector(selector));
 }
 history.scrollRestoration = 'manual';
+for (const type of ['wheel', 'pointerdown', 'keydown'])
+  window.addEventListener(type, () => { pendingScroll = null; }, {passive:true});
 window.addEventListener('popstate', event => navigation.restore(event.state));
 window.addEventListener('pagehide', () => navigation.save());
 let scrollSave;
@@ -1248,8 +1274,9 @@ const events = new RoomEvents(acceptState, online => {
 function connectEvents() {
   // Protect an activated performance across pauses, but not an idle viewer's
   // automatic queue preselection (which has never loaded any media).
-  const active = tabs.owns() && player.unlocked;
-  events.connect(active ? playback.entry?.job_id || '' : '', playingEntryId());
+  const song = current();
+  const active = tabs.owns() && player.unlocked && song?.status === 'completed';
+  events.connect(active ? song.job_id : '', playingEntryId());
 }
 function savePlayback() {
   lastPlaybackSave = Date.now();

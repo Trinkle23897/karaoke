@@ -64,6 +64,11 @@ test('room patches retain unchanged collections and apply progress, removal and 
     changes:{revision:3},collections:{entries:{upsert:[{id:'c'}],remove:['a'],order:['c','b']}}});
   assert.deepEqual(removed.entries,[{id:'c'},b]);
   assert.equal(removed.revision,3);
+  const history = [a], newRows = [{id:'c'}, b];
+  const sung = applyRoomPatch({...removed,history},{stream:'session',base:9,sequence:10,changes:{},
+    collections:{history:{upsert:newRows,remove:[],prepend:true}}});
+  assert.deepEqual(sung.history,[...newRows,a]);
+  assert.equal(sung.history[2],history[0]);
   assert.equal(applyRoomPatch(initial,{stream:'other',base:4}),null);
   assert.equal(applyRoomPatch(progress,{stream:'session',base:4}),null);
 });
@@ -674,6 +679,7 @@ test('an in-flight finish transfers with the audio session; the old response can
 
 test('manual preparation actions cover failures and backoff without interrupting an older performance', () => {
   assert.deepEqual(preparationRetry({status:'failed'}),{action:'retry',label:'重试'});
+  assert.deepEqual(preparationRetry({status:'completed',video_refresh_error:{}}),{action:'retry',label:'重试更新'});
   assert.deepEqual(preparationRetry({status:'queued',next_retry_at:123}),{action:'retry',label:'重试'});
   for (const status of ['completed','queued','running','unprepared']) assert.equal(preparationRetry({status}),null);
   const original={...song,status:'completed'}, local=new LocalPlayback();
@@ -1839,8 +1845,13 @@ test('a missing window drains already rendered audio before reporting buffering'
     const anchor=p.anchor;
     p.context.currentTime=p.audibleWhen+.18; frame();
     p.context.currentTime=anchor+8.1; frame();
+    // The input is in window 1, but the listener and any room update are
+    // still in window 0. A mix change must not cause an early rebuffer.
+    assert.ok(p.hasAudio(p.position()));
+    await p.load({...song,duration:80},p.position());
+    await p.apply({...state,position:0,mix:'original'},clockOffset());
     assert.deepEqual(waiting,[]);
-    assert.notEqual(p.anchor,null);
+    assert.equal(p.anchor,anchor);
     p.context.currentTime=anchor+8.19; frame(); frame();
     assert.deepEqual(waiting,[[8,100]]);
     assert.equal(p.anchor,null);

@@ -149,7 +149,9 @@ export function createVideoSearch(onChange, fetcher = fetch, getLocal = () => []
   }
   function snapshot() {
     if (!active) return null;
-    return structuredClone({query:active.query, mode:active.mode, providers:active.providers, autoSelectArtist:active.autoSelectArtist,
+    // restore() gets local matches from the live room, even after eviction.
+    const providers = {...active.providers, local:{results:[]}};
+    return structuredClone({query:active.query, mode:active.mode, providers, autoSelectArtist:active.autoSelectArtist,
       albums:[...albums].filter(([,record]) => record.data).map(([id,record]) => [id,record.data])});
   }
   function restore(saved) {
@@ -294,14 +296,24 @@ export function paginateSongs(songs, requestedPage = 1, size = 12) {
   return {songs:songs.slice(offset, offset + size), page, pages, offset};
 }
 
-// Match the source, not its title: translated titles and URL aliases share a queue entry.
+// As in video_url, only /watch takes its recording ID from the query.
+function videoId(url) {
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+      !['', '80', '443'].includes(url.port)) return null;
+  const parts = url.pathname.replace(/^\/+|\/+$/g, '').split('/');
+  let id;
+  if (url.hostname === 'youtu.be') id = parts[0];
+  else if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'].includes(url.hostname)) {
+    if (url.pathname === '/watch') id = url.searchParams.getAll('v').find(Boolean);
+    else if (parts.length === 2 && ['shorts', 'live', 'embed'].includes(parts[0])) id = parts[1];
+  }
+  return /^[\w-]{11}$/.test(id || '') ? id : null;
+}
+
 export function queueKey(song) {
   try {
-    const url = new URL(song.url);
-    const host = url.hostname.replace(/^(www|m|music)\./, '');
-    const id = host === 'youtu.be' ? url.pathname.slice(1) : host === 'youtube.com'
-      ? url.searchParams.get('v') || url.pathname.match(/^\/(?:shorts|live|embed)\/([^/]+)/)?.[1] : null;
-    if (/^[\w-]{11}$/.test(id || '')) return `youtube:${id}`;
+    const id = videoId(new URL(song.url));
+    if (id) return `youtube:${id}`;
   } catch { /* A known job can still be queued without a source URL. */ }
   return song.url || (song.job_id ? `job:${song.job_id}` : null);
 }
@@ -357,10 +369,9 @@ export function orderResults(songs, order) {
 export function previewURL(song, origin) {
   try {
     const url = new URL(song.url);
-    if (url.protocol === 'https:' && url.hostname === 'www.youtube.com' && !url.username && !url.password && !url.port) {
-      const id = url.searchParams.get('v');
-      if (/^[\w-]{11}$/.test(id || '')) return `https://www.youtube.com/embed/${id}?${new URLSearchParams({autoplay:'0', playsinline:'1', origin})}`;
-    }
+    const id = videoId(url);
+    if (id && url.protocol === 'https:' && url.hostname === 'www.youtube.com' && !url.port)
+      return `https://www.youtube.com/embed/${id}?${new URLSearchParams({autoplay:'0', playsinline:'1', origin})}`;
   } catch { /* Missing or retired source links have no embedded preview. */ }
   return '';
 }

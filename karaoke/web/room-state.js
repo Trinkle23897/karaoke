@@ -9,6 +9,10 @@ export function applyRoomPatch(current, patch) {
   const next = {...current, ...patch.changes, sequence:patch.sequence,
     server_time:patch.server_time, playback_entry:patch.playback_entry};
   for (const [key, delta] of Object.entries(patch.collections)) {
+    if (key === 'history' && delta.prepend) {
+      next.history = delta.upsert.concat(current.history);
+      continue;
+    }
     const items = new Map(current[key].map(item => [item.id, item]));
     for (const id of delta.remove) items.delete(id);
     for (const item of delta.upsert) items.set(item.id, item);
@@ -99,6 +103,8 @@ export function queueTopCandidates(entries, playingIds = []) {
 }
 
 export function preparationRetry(entry) {
+  if (entry?.status === 'completed' && entry.video_refresh_error)
+    return {action:'retry', label:'重试更新'};
   if (entry?.status === 'failed' || (entry?.status === 'queued' && entry.next_retry_at))
     return {action:'retry', label:'重试'};
   return null;

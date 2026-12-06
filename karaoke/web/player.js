@@ -547,9 +547,8 @@ export class Player {
     if (this.anchor === null || !this.ready || this.pendingStart) return;
     const stream = this.stream;
     const position = Math.max(this.startPosition, this.outputTime() - this.anchor);
-    const inputPosition = Math.max(this.startPosition,
-      this.context.currentTime - this.anchor + (this.pitchChain?.latency || 0));
-    stream.around(inputPosition);
+    // Keep the window still reaching the speakers available to playback updates.
+    stream.around(position);
     while (this.nextWindow < stream.count) {
       const audio = stream.windows.get(this.nextWindow)?.audio;
       if (!audio) break;

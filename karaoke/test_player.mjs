@@ -907,6 +907,27 @@ test('skip intro lands at the baked count-in and seeks all stems without resetti
   } finally {p.dispose();}
 });
 
+test('skip intro remains available for a verified MV after a failed or cancelled refresh', async t => {
+  const entry={...song,status:'completed',artifacts:{...song.artifacts,mv:'video.mp4?v=kept'}};
+  const opening={line:0,unit:0,start:12.25,onset:16.25};
+  let job;
+  t.mock.method(globalThis,'fetch',async url=>url==='/v1/jobs/one'
+    ? {ok:true,json:async()=>job} : fetchAudio(url));
+  for (const [status,playable,sha256,target] of [
+    ['failed',true,'kept',12.25], ['cancelled',true,'kept',12.25],
+    ['failed',true,'other',null], ['failed',false,'kept',null],
+    ['completed',false,'kept',null], ['failed',undefined,'kept',null],
+  ]) {
+    job={status,playable,result:{artifacts:{mv:{sha256}},quality:{countdown_events:[opening]}}};
+    const p=setup();
+    try {
+      await p.load(entry); await settled();
+      assert.equal(p.introSkipTarget(0),target,JSON.stringify({status,playable,sha256}));
+      assert.equal(p.introSkipTarget(12.25),null);
+    } finally {p.dispose();}
+  }
+});
+
 test('intro metadata never blocks playback or leaks from an older song or video revision', async t => {
   const pending=[];
   t.mock.method(globalThis,'fetch',url=>url==='/v1/jobs/one'

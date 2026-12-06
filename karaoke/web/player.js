@@ -450,9 +450,11 @@ export class Player {
       const response = await fetch(`/v1/jobs/${entry.job_id}`, {signal});
       if (!response.ok) return;
       const job = await response.json();
+      // A failed or cancelled refresh can leave the previous MV playable.
+      const playable = job.playable ?? (job.status === 'completed');
       const opening = job.result?.quality?.countdown_events?.[0];
       // Use the countdown baked into this exact video, never infer an onset.
-      if (signal.aborted || !this.matches(entry) || job.status !== 'completed' ||
+      if (signal.aborted || !this.matches(entry) || !playable ||
           job.result?.artifacts?.mv?.sha256 !== version) return;
       if (opening?.line === 0 && opening.unit === 0 && Number.isFinite(opening.start) &&
           opening.start > 0 && Number.isFinite(opening.onset) &&

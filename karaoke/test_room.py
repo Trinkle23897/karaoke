@@ -22,6 +22,7 @@ from karaoke.room import (
     Room,
     RoomCommand,
     Updates,
+    remote_id,
 )
 from karaoke.test_api import URL, cache_fixture, fake_worker, finished
 
@@ -1465,8 +1466,12 @@ class RemoteStream:
         await self.stream.aclose()
 
 
+KEY = 'living-room-secret-key'
+TV = remote_id(KEY)
+
+
 def remote_state(seq=0, session='tab', **changes):
-    return RemoteState.model_validate({**dict(session=session, seq=seq, phase='paused', entry_id='song', job_id='job',
+    return RemoteState.model_validate({**dict(key=KEY, session=session, seq=seq, phase='paused', entry_id='song', job_id='job',
         position=12., lead=0., lead_restore=1., pitch=0), **changes})
 
 
@@ -1479,7 +1484,7 @@ def test_remote_commands_reach_only_their_display_and_never_touch_the_room(tmp_p
     room, hub = app.state.room, app.state.room.remote
 
     async def check():
-        display = RemoteStream(room, display=('tv', 'tab', 'Mac'))
+        display = RemoteStream(room, display=(TV, 'tab', 'Mac'))
         other = RemoteStream(room, display=('other', 'tab', 'PC'))
         viewer, watcher = RemoteStream(room), RemoteStream(room, watch=True)
         streams = [display, other, viewer, watcher]
@@ -1488,18 +1493,18 @@ def test_remote_commands_reach_only_their_display_and_never_touch_the_room(tmp_p
                 assert (await stream.next())[0] == 'room'
             assert await watcher.next() == ('remote', {'displays': []})  # Connected, but nothing reported yet.
             generation, revision = room.updates.generation, room.read()['revision']
-            hub.report('tv', remote_state())
+            hub.report(remote_state())
             kind, data = await watcher.next()
             assert kind == 'remote'
-            assert [(d['id'], d['name'], d['session'], d['state']['position']) for d in data['displays']] == [('tv', 'Mac', 'tab', 12.)]
-            hub.command('tv', remote_command())
+            assert [(d['id'], d['name'], d['session'], d['state']['position']) for d in data['displays']] == [(TV, 'Mac', 'tab', 12.)]
+            hub.command(TV, remote_command())
             kind, command = await display.next()
             assert (kind, command['command_id'], command['action']) == ('remote_command', 'one', 'pause')
             assert 0 < command['expires_at'] - time.time() <= hub.EXPIRES
-            hub.report('tv', remote_state(1, position=13., results=[dict(command_id='one', status='applied')]))
+            hub.report(remote_state(1, position=13., results=[dict(command_id='one', status='applied')]))
             assert (await watcher.next())[1]['displays'][0]['results'] == [dict(command_id='one', status='applied')]
             # Skipping a song that was still preparing must not record it as sung.
-            hub.command('tv', remote_command('two', action='next', waiting=True))
+            hub.command(TV, remote_command('two', action='next', waiting=True))
             assert (await display.next())[1]['waiting'] is True
             # No broadcast, no queue revision, and not one byte for anyone else.
             assert (room.updates.generation, room.read()['revision']) == (generation, revision)
@@ -1517,23 +1522,23 @@ def test_remote_command_survives_a_reopened_stream_once_but_never_outlives_its_d
     hub = room.remote
 
     async def check():
-        first = RemoteStream(room, display=('tv', 'tab', 'Mac'))
+        first = RemoteStream(room, display=(TV, 'tab', 'Mac'))
         await first.next()
-        hub.command('tv', remote_command('lost', action='next'))
+        hub.command(TV, remote_command('lost', action='next'))
         assert (await first.next())[1]['command_id'] == 'lost'
         await first.close()  # The connection died before the display answered.
-        hub.command('tv', remote_command('while-away'))
-        hub.command('tv', remote_command('while-away'))  # The remote retried its request.
-        second = RemoteStream(room, display=('tv', 'tab', 'Mac'))
+        hub.command(TV, remote_command('while-away'))
+        hub.command(TV, remote_command('while-away'))  # The remote retried its request.
+        second = RemoteStream(room, display=(TV, 'tab', 'Mac'))
         assert (await second.next())[0] == 'room'
         assert [(await second.next())[1]['command_id'] for _ in range(2)] == ['lost', 'while-away']
-        hub.report('tv', remote_state(results=[dict(command_id='lost', status='applied'), dict(command_id='while-away', status='stale')]))
+        hub.report(remote_state(results=[dict(command_id='lost', status='applied'), dict(command_id='while-away', status='stale')]))
         await second.close()
-        hub.command('tv', remote_command('late', action='next'))
+        hub.command(TV, remote_command('late', action='next'))
         now = time.time()
         with monkeypatch.context() as patch:
             patch.setattr(time, 'time', lambda: now+hub.EXPIRES+1)
-            third = RemoteStream(room, display=('tv', 'tab', 'Mac'))
+            third = RemoteStream(room, display=(TV, 'tab', 'Mac'))
             assert (await third.next())[0] == 'room'
             with pytest.raises(TimeoutError):
                 await third.next(.02)
@@ -1548,28 +1553,28 @@ def test_remote_display_goes_offline_after_a_grace_and_a_handover_rejects_the_ol
 
     async def check():
         with pytest.raises(HTTPException) as missing:
-            hub.command('tv', remote_command())  # A device that never opted in cannot be addressed.
+            hub.command(TV, remote_command())  # A device that never opted in cannot be addressed.
         assert missing.value.status_code == 404
-        old = RemoteStream(room, display=('tv', 'tab', 'Mac'))
+        old = RemoteStream(room, display=(TV, 'tab', 'Mac'))
         await old.next()
-        hub.report('tv', remote_state(5))
+        hub.report(remote_state(5))
         with pytest.raises(HTTPException) as stale:
-            hub.report('tv', remote_state(5))
+            hub.report(remote_state(5))
         assert stale.value.status_code == 409
-        new = RemoteStream(room, display=('tv', 'next-tab', 'Mac'))
+        new = RemoteStream(room, display=(TV, 'next-tab', 'Mac'))
         await new.next()
-        for call in (lambda: hub.report('tv', remote_state(6)), lambda: hub.command('tv', remote_command())):
+        for call in (lambda: hub.report(remote_state(6)), lambda: hub.command(TV, remote_command())):
             with pytest.raises(HTTPException) as replaced:
                 call()
             assert replaced.value.status_code == 409
         await old.close()
         await asyncio.sleep(.05)
-        hub.report('tv', remote_state(0, 'next-tab'))  # The old tab leaving must not take the new one down.
+        hub.report(remote_state(0, 'next-tab'))  # The old tab leaving must not take the new one down.
         await new.close()
-        hub.command('tv', remote_command(session='next-tab'))  # Still within the grace of a song change.
+        hub.command(TV, remote_command(session='next-tab'))  # Still within the grace of a song change.
         await asyncio.sleep(.05)
         with pytest.raises(HTTPException) as offline:
-            hub.command('tv', remote_command(session='next-tab'))
+            hub.command(TV, remote_command(session='next-tab'))
         assert offline.value.status_code == 404
         assert not hub.displays and not hub.watchers
     asyncio.run(check())
@@ -1580,12 +1585,12 @@ def test_remote_mailbox_is_bounded_and_a_room_update_is_not_resent_to_a_woken_st
     hub = room.remote
 
     async def check():
-        display = RemoteStream(room, display=('tv', 'tab', 'Mac'))
+        display = RemoteStream(room, display=(TV, 'tab', 'Mac'))
         await display.next()
         for number in range(hub.LIMIT):
-            hub.command('tv', remote_command(f'c{number}'))
+            hub.command(TV, remote_command(f'c{number}'))
         with pytest.raises(HTTPException) as full:
-            hub.command('tv', remote_command('overflow'))
+            hub.command(TV, remote_command('overflow'))
         assert full.value.status_code == 429
         assert [(await display.next())[0] for _ in range(hub.LIMIT)] == ['remote_command']*hub.LIMIT
         room.updates.publish()
@@ -1597,20 +1602,120 @@ def test_remote_mailbox_is_bounded_and_a_room_update_is_not_resent_to_a_woken_st
 def test_remote_endpoints_validate_roles_and_commands(tmp_path):
     app = create_app(tmp_path, version='test')
     with TestClient(app) as client:
-        for query in ('watch=1&display_id=tv&display_session=tab', 'display_id=tv', 'display_session=tab', 'display_id=a%20b&display_session=tab'):
+        for query in (f'watch=1&display_key={KEY}&display_session=tab', f'display_key={KEY}', 'display_session=tab',
+                      'display_key=short&display_session=tab', 'display_key=a%20b%20c%20d%20e%20f%20g%20h&display_session=tab'):
             assert client.get(f'/v1/room/events?{query}').status_code == 422
         valid = dict(command_id='one', session='tab', action='pause', entry_id='song')
-        assert client.post('/v1/remote/displays/tv/commands', json=valid).status_code == 404
-        for change in (dict(action='toggle_lead'), dict(entry_id=None), dict(action='seek'), dict(action='seek', position=-1),
+        assert client.post(f'/v1/remote/displays/{TV}/commands', json=valid).status_code == 404
+        for change in (dict(action='toggle_lead'), dict(action='next', entry_id=None), dict(action='skip_intro', entry_id=None), dict(action='seek'), dict(action='seek', position=-1),
                        dict(action='lead', level=1.1), dict(action='pitch', pitch_semitones=7), dict(command_id='a b'), dict(extra=1)):
-            assert client.post('/v1/remote/displays/tv/commands', json={**valid, **change}).status_code == 422, change
-        assert client.post('/v1/remote/displays/tv/commands', json={**valid, 'action': 'play', 'entry_id': None}).status_code == 404
-        assert client.post('/v1/remote/displays/tv/state', json=remote_state().model_dump()).status_code == 404
-        assert client.post('/v1/remote/displays/tv/state', json={**remote_state().model_dump(), 'phase': 'other'}).status_code == 422
-        app.state.room.remote.displays['tv'] = RemoteDisplay('tab', 'Mac')
+            assert client.post(f'/v1/remote/displays/{TV}/commands', json={**valid, **change}).status_code == 422, change
+        for action in ('play', 'pause'):  # Waiting to sing has no song to name.
+            assert client.post(f'/v1/remote/displays/{TV}/commands', json={**valid, 'action': action, 'entry_id': None}).status_code == 404
+        assert client.post('/v1/remote/display/state', json=remote_state().model_dump()).status_code == 404
+        assert client.post('/v1/remote/display/state', json={**remote_state().model_dump(), 'phase': 'other'}).status_code == 422
+        app.state.room.remote.displays[TV] = RemoteDisplay('tab', 'Mac')
         # The page parses every reply as JSON; an empty body would look like a failed report.
-        assert client.post('/v1/remote/displays/tv/state', json=remote_state().model_dump()).json() == {'seq': 0}
-        assert client.post('/v1/remote/displays/tv/commands', json=valid).json() == {'command_id': 'one'}
+        assert client.post('/v1/remote/display/state', json=remote_state().model_dump()).json() == {'seq': 0}
+        assert client.post(f'/v1/remote/displays/{TV}/commands', json=valid).json() == {'command_id': 'one'}
+        skipped = remote_state(1, entry_id=None, all_skipped=True, results=[dict(command_id='one', status='passed')])
+        assert client.post('/v1/remote/display/state', json=skipped.model_dump()).json() == {'seq': 1}
+        assert app.state.room.remote.displays[TV].state['all_skipped'] is True
+
+
+def test_a_remote_can_neither_report_as_a_display_nor_take_over_its_id(tmp_path):
+    app = create_app(tmp_path, version='test')
+    hub = app.state.room.remote
+    with TestClient(app) as client, client.stream('GET', f'/v1/room/events?display_key={KEY}&display_session=tab') as display:
+        assert next(display.iter_lines()) == 'event: room'
+        assert client.post('/v1/remote/display/state', json=remote_state().model_dump()).status_code == 200
+        with client.stream('GET', '/v1/room/events?watch=1') as watcher:
+            seen = ''
+            for line in watcher.iter_lines():
+                seen += line
+                if line.startswith('data:') and '"displays"' in line:
+                    break
+        # A remote learns the ID and session it needs to send commands, never the key.
+        assert TV in seen and 'tab' in seen and KEY not in seen
+        intruder = {**remote_state(99).model_dump(), 'key': 'intruder-secret-key'}
+        assert client.post('/v1/remote/display/state', json=intruder).status_code == 404
+        with client.stream('GET', '/v1/room/events?display_key=intruder-secret-key&display_session=tab') as other:
+            next(other.iter_lines())
+            assert hub.displays[TV].session == 'tab' and len(hub.displays) == 2
+        # The real display keeps its sequence and its commands.
+        assert client.post('/v1/remote/display/state', json=remote_state(1).model_dump()).status_code == 200
+        command = dict(command_id='one', session='tab', action='pause', entry_id='song')
+        assert client.post(f'/v1/remote/displays/{TV}/commands', json=command).status_code == 202
+
+
+def test_turning_remote_control_off_withdraws_the_display_and_its_commands(tmp_path):
+    app = create_app(tmp_path, version='test')
+    room, hub = app.state.room, app.state.room.remote
+
+    async def check():
+        display, watcher = RemoteStream(room, display=(TV, 'tab:first', 'Mac')), RemoteStream(room, watch=True)
+        for stream in (display, watcher):
+            await stream.next()
+        await watcher.next()
+        hub.report(remote_state(session='tab:first'))
+        await watcher.next()
+        hub.command(TV, remote_command('while-off', session='tab:first'))
+        await display.next()
+        hub.leave(TV, 'tab:other')  # Only the display's own session can withdraw it.
+        assert TV in hub.displays
+        hub.leave(TV, 'tab:first')
+        assert TV not in hub.displays  # At once, not after the reconnection grace.
+        assert (await watcher.next())[1] == {'displays': []}
+        with pytest.raises(HTTPException) as gone:
+            hub.command(TV, remote_command('late', session='tab:first'))
+        assert gone.value.status_code == 404
+        # Turning it back on is a new session, and nothing sent before runs.
+        again = RemoteStream(room, display=(TV, 'tab:second', 'Mac'))
+        assert (await again.next())[0] == 'room'
+        with pytest.raises(TimeoutError):
+            await again.next(.02)
+        for stream in (display, watcher, again):
+            await stream.close()
+    asyncio.run(check())
+    with TestClient(app) as client:
+        assert client.post('/v1/remote/display/leave', json=dict(key=KEY, session='tab')).json() == {'left': True}
+
+
+def test_a_reconnection_cancels_the_earlier_offline_countdown(tmp_path, monkeypatch):
+    monkeypatch.setattr(RemoteHub, 'GRACE', .06)
+    room = create_app(tmp_path, version='test').state.room
+    hub = room.remote
+
+    async def check():
+        for _ in range(2):  # Change songs twice: disconnect, reconnect, disconnect.
+            stream = RemoteStream(room, display=(TV, 'tab', 'Mac'))
+            await stream.next()
+            await stream.close()
+            await asyncio.sleep(.04)
+        # The first countdown would have ended here; only the last one counts.
+        assert TV in hub.displays
+        stream = RemoteStream(room, display=(TV, 'tab', 'Mac'))
+        await stream.next()
+        await asyncio.sleep(.1)
+        assert TV in hub.displays  # Back online, so no countdown is left running.
+        await stream.close()
+        await asyncio.sleep(.1)
+        assert TV not in hub.displays
+    asyncio.run(check())
+
+
+def test_a_long_stream_remembers_only_unacknowledged_commands(tmp_path):
+    hub = create_app(tmp_path, version='test').state.room.remote
+
+    async def check():
+        display, sent = hub.connect(TV, 'tab', 'Mac', asyncio.Queue()), set()
+        for number in range(1000):
+            hub.command(TV, remote_command(f'c{number}'))
+            assert len(list(hub.commands(display, sent))) == 1
+            hub.report(remote_state(number, results=[dict(command_id=f'c{number}', status='applied')]))
+        list(hub.commands(display, sent))
+        assert sent == set()
+    asyncio.run(check())
 
 
 def test_progress_is_received_before_worker_exits(tmp_path):

@@ -205,7 +205,9 @@ body[data-view="player"] .workspace{
   .player-heading{display:contents}
   .player-heading h1{display:-webkit-box;white-space:normal;text-wrap:balance;font-size:16px}
   .player-heading .song-info-row{display:block}
-  .player-heading .player-tools{grid-column:3;justify-self:end;flex-direction:column;align-items:flex-end}
+  /* Stay inside the side column: a long display name must not slide under the MV. */
+  .player-heading .player-tools{grid-column:3;justify-self:stretch;min-width:0;flex-direction:column;align-items:flex-end}
+  .player-heading .remote-target{max-width:100%}
   .player-heading .icon-button{width:44px;height:44px}
   .player-stage:not(.is-fullscreen){grid-area:1 / 2;height:100%;margin:0;align-items:center}
   .transport,.player-stage.is-fullscreen .transport{

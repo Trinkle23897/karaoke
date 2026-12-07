@@ -1,5 +1,6 @@
 """One persistent karaoke room, with a playlist independent of preparation jobs."""
 import asyncio
+import hashlib
 import json
 import time
 from collections import Counter, deque
@@ -48,6 +49,13 @@ class RoomCommand(BaseModel):
 
 
 REMOTE_ID = r'^[\w.:-]{1,80}$'
+# A display's own secret; its public ID is derived from it, so a remote that
+# can see the ID can neither report as that display nor take the ID over.
+REMOTE_KEY = r'^[\w-]{16,80}$'
+
+
+def remote_id(key):
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
 class RemoteCommand(BaseModel):
@@ -55,7 +63,7 @@ class RemoteCommand(BaseModel):
     model_config = ConfigDict(extra='forbid')
     command_id: str = Field(pattern=REMOTE_ID)
     session: str = Field(pattern=REMOTE_ID)
-    action: Literal['play', 'pause', 'restart', 'next', 'remove', 'seek', 'lead', 'pitch']
+    action: Literal['play', 'pause', 'restart', 'next', 'remove', 'seek', 'skip_intro', 'lead', 'pitch']
     entry_id: str | None = Field(default=None, max_length=80)
     position: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     level: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
@@ -65,8 +73,9 @@ class RemoteCommand(BaseModel):
 
     @model_validator(mode='after')
     def complete(self):
-        # Only play may target an empty playlist: it means "keep waiting to sing".
-        if self.entry_id is None and self.action not in ('play', 'lead'):
+        # Waiting to sing has no song: play keeps waiting and pause stops. The
+        # display still refuses either once a song has arrived.
+        if self.entry_id is None and self.action not in ('play', 'pause', 'lead'):
             raise ValueError('entry_id is required')
         value = dict(seek='position', lead='level', pitch='pitch_semitones').get(self.action)
         if value and getattr(self, value) is None:
@@ -77,11 +86,12 @@ class RemoteCommand(BaseModel):
 class RemoteResult(BaseModel):
     model_config = ConfigDict(extra='forbid')
     command_id: str = Field(pattern=REMOTE_ID)
-    status: Literal['applied', 'stale', 'expired', 'locked', 'unavailable', 'failed']
+    status: Literal['applied', 'stale', 'expired', 'locked', 'unavailable', 'passed', 'failed']
 
 
 class RemoteState(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    key: str = Field(pattern=REMOTE_KEY)
     session: str = Field(pattern=REMOTE_ID)
     seq: int = Field(ge=0)
     phase: Literal['locked', 'idle', 'waiting', 'loading', 'playing', 'paused', 'error']
@@ -93,7 +103,14 @@ class RemoteState(BaseModel):
     lead_restore: float = Field(ge=0, le=1, allow_inf_nan=False)
     pitch: int = Field(ge=-6, le=6)
     intro_start: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    all_skipped: bool = False
     results: list[RemoteResult] = Field(default=[], max_length=32)
+
+
+class RemoteLeave(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    key: str = Field(pattern=REMOTE_KEY)
+    session: str = Field(pattern=REMOTE_ID)
 
 
 class AddSong(BaseModel):
@@ -221,6 +238,7 @@ class RemoteDisplay:
     seq: int = -1
     state: dict | None = None
     results: deque = field(default_factory=lambda: deque(maxlen=16))
+    timer: Any = None
 
 
 class RemoteHub:
@@ -247,24 +265,37 @@ class RemoteHub:
     def connect(self, display_id, session, name, queue):
         display = self.displays.get(display_id)
         if display is None or display.session != session:
-            # A tab handover starts over; commands for the old tab die with it.
+            # A tab handover or a new opt-in starts over; older commands die with it.
+            if display:
+                self.forget(display_id, display)
             display = self.displays[display_id] = RemoteDisplay(session, name)
             self.changed()
+        if display.timer:
+            display.timer.cancel()
+            display.timer = None
         display.name = name
         display.streams.add(queue)
         return display
 
+    def forget(self, display_id, display):
+        if display.timer:
+            display.timer.cancel()
+        if self.displays.get(display_id) is display:
+            del self.displays[display_id]
+            self.changed()
+
     def disconnect(self, display_id, display, queue):
         display.streams.discard(queue)
-
-        def forget():
-            if not display.streams and self.displays.get(display_id) is display:
-                del self.displays[display_id]
-                self.changed()
-
         # Changing songs reopens the event stream, which is not going offline.
-        if not display.streams:
-            asyncio.get_running_loop().call_later(self.GRACE, forget)
+        # Each reconnection cancels the countdown, so only the last one counts.
+        if not display.streams and self.displays.get(display_id) is display:
+            display.timer = asyncio.get_running_loop().call_later(self.GRACE, self.forget, display_id, display)
+
+    def leave(self, display_id, session):
+        """Turning remote control off withdraws at once, with every pending command."""
+        display = self.displays.get(display_id)
+        if display and display.session == session:
+            self.forget(display_id, display)
 
     def find(self, display_id, session):
         display = self.displays.get(display_id)
@@ -284,11 +315,12 @@ class RemoteHub:
         display.mailbox.append(dict(command.model_dump(exclude_none=True), expires_at=now+self.EXPIRES))
         self.wake(display.streams)
 
-    def report(self, display_id, state):
+    def report(self, state):
+        display_id = remote_id(state.key)
         display = self.find(display_id, state.session)
         if state.seq <= display.seq:
             raise HTTPException(409, '播放状态已过期')
-        data = state.model_dump(exclude={'session', 'seq', 'results'})
+        data = state.model_dump(exclude={'key', 'session', 'seq', 'results'})
         results = [result.model_dump() for result in state.results]
         done = {result['command_id'] for result in results}
         display.mailbox = [item for item in display.mailbox if item['command_id'] not in done]
@@ -301,6 +333,8 @@ class RemoteHub:
     def commands(display, sent):
         """Unacknowledged commands, so a reopened stream delivers them again."""
         now = time.time()
+        # Remember only what is still waiting, or one long stream keeps every ID.
+        sent.intersection_update(item['command_id'] for item in display.mailbox)
         for item in display.mailbox:
             if item['command_id'] not in sent and item['expires_at'] > now:
                 sent.add(item['command_id'])

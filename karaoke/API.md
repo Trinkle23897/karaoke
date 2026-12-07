@@ -78,9 +78,11 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 ### 遥控
 
-播放屏连接 SSE 时带 `display_id`、`display_session` 和可选的 `display_name`，收到 `remote_command`；遥控带 `watch=1`，收到 `remote`，内容是在线播放屏的状态和最近的指令结果。两种角色不能同时使用。状态只在变化时上报，不推进房间修订号，也不发给普通连接；`started_at` 使用服务端时钟，遥控据此推算进度。
+播放屏在本浏览器保存一个随机密钥 `key`，连接 SSE 时带 `display_key`、`display_session` 和可选的 `display_name`，收到 `remote_command`。服务端以密钥的 SHA-256 前 32 位十六进制作为播放屏编号，遥控只能看到编号，因此不能冒名上报或接管编号。遥控带 `watch=1`，收到 `remote`，内容是在线播放屏的编号、名称、会话、状态和最近的指令结果。两种角色不能同时使用。
 
-指令体为 `{command_id, session, action, entry_id}`，`action` 是 `play`、`pause`、`restart`、`next`（可带 `waiting: true`，表示点击时歌曲仍在准备，只跳过、不记为唱过）、`remove`、`seek`（`position`）、`lead`（`level`）或 `pitch`（`pitch_semitones`），均传绝对值。除 `play` 和 `lead` 外必须带 `entry_id`。`session` 必须是播放屏当前会话，否则返回 409；未开放或已离线返回 404；未执行的指令超过 16 条返回 429。指令 5 秒后失效，连接重建时只重发未确认且未过期的指令。播放屏返回 `applied`、`stale`、`expired`、`locked`、`unavailable` 或 `failed`。这些内容只在内存里，服务重启后由播放屏重新上报。设计说明见[遥控设计](docs/design/remote-control.md)。
+播放屏用 `POST /v1/remote/display/state` 上报 `{key, session, seq, …}`，`seq` 必须递增；只在状态变化时上报，不推进房间修订号，也不发给普通连接。`started_at` 使用服务端时钟，遥控据此推算进度；`all_skipped` 表示待唱歌曲都已跳过。每次打开遥控开关都换一个会话；关闭时用 `POST /v1/remote/display/leave`（`{key, session}`）立即下线，未执行的指令一并作废。普通断线有 3 秒宽限，期间重连不算下线。
+
+遥控用 `POST /v1/remote/displays/{id}/commands` 发送 `{command_id, session, action, entry_id}`，`action` 是 `play`、`pause`、`restart`、`next`（可带 `waiting: true`，表示点击时歌曲仍在准备，只跳过、不记为唱过）、`remove`、`seek`（`position`）、`skip_intro`、`lead`（`level`）或 `pitch`（`pitch_semitones`），均传绝对值。`skip_intro` 由播放屏按自己的实时进度重新计算跳转点，已过前奏则返回 `passed`。除 `play`、`pause` 和 `lead` 外必须带 `entry_id`；不带时只对没有当前歌曲的播放屏生效。`session` 必须是播放屏当前会话，否则返回 409；未开放或已离线返回 404；未执行的指令超过 16 条返回 429。指令 5 秒后失效，连接重建时只重发未确认且未过期的指令。播放屏返回 `applied`、`stale`、`expired`、`locked`、`unavailable`、`passed` 或 `failed`。这些内容只在内存里，服务重启后由播放屏重新上报。设计说明见[遥控设计](docs/design/remote-control.md)。
 
 ### 分段播放
 

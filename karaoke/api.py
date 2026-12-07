@@ -52,13 +52,16 @@ from .job_schema import retry_fields as source_retry_fields
 from .lyric_availability import LyricAvailability
 from .room import (
     REMOTE_ID,
+    REMOTE_KEY,
     AddSong,
     RemoteCommand,
+    RemoteLeave,
     RemoteState,
     Room,
     RoomCommand,
     Updates,
     artifact_url,
+    remote_id,
 )
 from .video_search import SearchCursorExpired, VideoSearch
 
@@ -963,20 +966,26 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
 
     @app.get('/v1/room/events')
     async def room_events(job_id: str | None = None, playing_entry_id: str | None = None,
-                          display_id: str | None = Query(default=None, pattern=REMOTE_ID),
+                          display_key: str | None = Query(default=None, pattern=REMOTE_KEY),
                           display_session: str | None = Query(default=None, pattern=REMOTE_ID),
                           display_name: str = Query(default='播放屏', min_length=1, max_length=40),
                           watch: bool = False):
-        if bool(display_id) != bool(display_session) or (watch and display_id):
-            raise HTTPException(422, '播放屏需要编号和会话，且不能同时是遥控')
-        display = (display_id, display_session, display_name) if display_id else None
+        if bool(display_key) != bool(display_session) or (watch and display_key):
+            raise HTTPException(422, '播放屏需要密钥和会话，且不能同时是遥控')
+        display = (remote_id(display_key), display_session, display_name) if display_key else None
         return StreamingResponse(room.events(job_id, playing_entry_id, display=display, watch=watch),
             media_type='text/event-stream', headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
-    @app.post('/v1/remote/displays/{display_id}/state')
-    async def remote_state(display_id: str, payload: RemoteState):
-        room.remote.report(display_id, payload)
+    # A display identifies itself by its key; remotes only ever see the ID.
+    @app.post('/v1/remote/display/state')
+    async def remote_state(payload: RemoteState):
+        room.remote.report(payload)
         return dict(seq=payload.seq)
+
+    @app.post('/v1/remote/display/leave')
+    async def remote_leave(payload: RemoteLeave):
+        room.remote.leave(remote_id(payload.key), payload.session)
+        return dict(left=True)
 
     @app.post('/v1/remote/displays/{display_id}/commands', status_code=202)
     async def remote_command(display_id: str, payload: RemoteCommand):

@@ -102,7 +102,7 @@ async function request(path, body, timeout = 0) {
 
 async function command(action, extra = {}, claim = !['ready','buffering'].includes(action)) {
   try {
-    if (['play','pause','seek','restart','next','lead','toggle_lead','pitch','ready','buffering'].includes(action) ||
+    if (['play','pause','seek','skip_intro','restart','next','lead','toggle_lead','pitch','ready','buffering'].includes(action) ||
         (action === 'remove' && extra.entry_id === state.current_id)) {
       if (remote) return await remoteCommand(action, extra);
       if (!claim && !tabs.owns()) return null;
@@ -159,6 +159,7 @@ async function remoteCommand(action, extra) {
 }
 
 function remoteStatus() {
+  if (remote.allSkipped && ['idle','waiting','paused'].includes(remote.phase)) return '待唱歌曲都已跳过';
   return {offline:remote.chosen ? '播放屏已断开' : '没有可遥控的播放屏', choose:'请选择播放屏', locked:'请先在播放屏上点一次播放',
     error:'播放屏加载失败，点播放重试', loading:'播放屏正在加载', waiting:current() ? '播放屏正在等待歌曲' : '准备好后自动接唱', idle:'请先点歌', paused:'已暂停', playing:'正在播放屏上播放'}[remote.phase];
 }
@@ -1099,7 +1100,7 @@ async function activate() {
 }
 
 async function togglePlay() {
-  if (remote) { await command(state.playing ? 'pause' : 'play'); return; }
+  if (remote) { await command(state.playing && !playback.allSkipped ? 'pause' : 'play'); return; }
   const wasUnlocked = tabs.owns() && player.unlocked;
   // Pause is an intent change, not a request to reactivate the audio device.
   if (state.playing && wasUnlocked) { await command('pause'); return; }
@@ -1261,11 +1262,13 @@ $('history-list').onclick = async event => {
 $('play-toggle').onclick = togglePlay;
 for (const [id, step] of [['pitch-down', -1], ['pitch-up', 1]]) {
   $(id).onclick = () => {
+    // A press waits for the one before it, but still means this display and song.
+    const target = remote ? remote.target() : undefined;
     pitchRequest = pitchRequest.then(async () => {
       if (!(await activate())) return;
       if (player.pitchError) { toast(player.pitchError.message); return; }
       const pitch = Math.max(-6, Math.min(6, (state.pitch_semitones || 0) + step));
-      await command('pitch', {pitch_semitones:pitch});
+      await command('pitch', {pitch_semitones:pitch, target});
     });
   };
 }
@@ -1300,6 +1303,7 @@ bindSongButton($('next-song'), current, async song => {
 $('now-song').onclick = () => switchView('player');
 bindSongButton($('transport-restart'), current, song => command('restart', {entry_id:song.id}));
 bindSongButton($('skip-intro'), current, song => {
+  if (remote) return command('skip_intro', {entry_id:song.id});
   const position = introSkipTarget();
   if (position !== null) command('seek', {entry_id:song.id, position});
 });
@@ -1374,7 +1378,14 @@ const displayKey = 'karaokeRemoteDisplay';
 function displaySettings() {
   let saved;
   try { saved = JSON.parse(tabStorage.getItem(displayKey)); } catch { /* Private mode keeps this page's choice below. */ }
-  return saved || displaySettings.fallback || {id:crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`, enabled:false};
+  if (saved?.key) return saved;
+  if (!displaySettings.fallback) {
+    // The key goes only to the server, which shows remotes an ID derived from
+    // it. crypto.randomUUID() needs HTTPS, and a LAN display is plain HTTP.
+    const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    saveDisplaySettings({key, enabled:Boolean(saved?.enabled)});
+  }
+  return displaySettings.fallback;
 }
 function saveDisplaySettings(value) {
   displaySettings.fallback = value;
@@ -1392,9 +1403,9 @@ function displayName() {
 function displayRole() {
   const settings = displaySettings();
   if (!settings.enabled || !tabs.owns()) { display.stop(); return {}; }
-  display.id = settings.id;
+  display.key = settings.key;
   display.start(tabs.record.session);
-  return {display_id:settings.id, display_session:tabs.record.session, display_name:displayName()};
+  return {display_key:settings.key, display_session:display.session, display_name:displayName()};
 }
 function connectEvents() {
   // Protect an activated performance across pauses, but not an idle viewer's
@@ -1458,14 +1469,17 @@ const display = remote ? null : new RemoteDisplay('', (path, body) => request(pa
   state:() => ({phase:displayPhase(), entry_id:current()?.id || null, job_id:current()?.job_id || null, position:state.position,
     started_at:playback.state.started_at,
     lead:state.levels.lead_vocals, lead_restore:playback.leadRestore, pitch:state.pitch_semitones || 0,
-    intro_start:player.ready && player.matches(current()) ? player.introSkipTarget(0) : null}),
+    intro_start:player.ready && player.matches(current()) ? player.introSkipTarget(0) : null, all_skipped:playback.allSkipped}),
   entry:() => current()?.id || null,
   locked:soundLocked,
   pitchUnavailable:() => Boolean(player.pitchError),
   run:async (action, extra) => {
     // A running context needs no gesture, e.g. to retry after a failed load.
     if (action !== 'remove' && !player.unlocked && !soundLocked()) await player.unlock();
-    return command(action, extra, false);
+    if (action !== 'skip_intro') return command(action, extra, false);
+    // Judge the intro by where this display is now, not where the remote saw it.
+    const position = introSkipTarget();
+    return position === null ? 'passed' : command('seek', {entry_id:extra.entry_id, position}, false);
   },
 }, () => clockOffset);
 setupRemote();

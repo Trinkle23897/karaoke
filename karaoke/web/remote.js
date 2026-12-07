@@ -1,28 +1,37 @@
 // A display owns its playback and opts in. A remote only asks; it never plays,
 // and a command that is late, repeated or meant for another song does nothing.
-const NEEDS_SOUND = new Set(['play','restart','next','seek']);
+const NEEDS_SOUND = new Set(['play','restart','next','seek','skip_intro']);
 
 export class RemoteDisplay {
+  // key is this display's secret: the server derives the public ID from it.
   // send(path, body) posts; host exposes the live performance of this tab.
-  constructor(id, send, host, clockOffset = () => 0) {
-    Object.assign(this, {id, send, host, clockOffset, seq:0, failures:0, results:[], done:new Map(), queue:Promise.resolve()});
+  constructor(key, send, host, clockOffset = () => 0, nonce = () => Math.random().toString(36).slice(2, 10)) {
+    Object.assign(this, {key, send, host, clockOffset, nonce, seq:0, failures:0, results:[], done:new Map(), queue:Promise.resolve()});
   }
-  start(session) {
-    if (this.session === session) return;
+  // tab is the playback session. Each opt-in gets a session of its own, so a
+  // command sent while remote control was off can never run after it is on.
+  start(tab) {
+    if (this.tab === tab) return;
+    this.tab = tab;
     // seq keeps rising: the server may still hold this session's last report.
-    this.session = session; this.results = []; this.done.clear();
-    this.last = null; this.retrying(0);
+    this.session = tab ? `${tab}:${this.nonce()}` : null; this.results = []; this.done.clear();
+    // Report once the event stream has registered this session, not before.
+    this.connected = false; this.last = null; this.retrying(0);
   }
-  stop() { this.start(null); }
+  stop() {
+    // Withdraw at once rather than waiting out the reconnection grace.
+    if (this.session) this.send('/v1/remote/display/leave', {key:this.key, session:this.session}).catch(() => {});
+    this.start(null);
+  }
   // The server forgot or never had this state: a new connection starts over.
-  resync() { this.last = null; this.retrying(0); this.report(); }
+  resync() { this.connected = true; this.last = null; this.retrying(0); this.report(); }
   retrying(failures) {
     clearTimeout(this.timer);
     this.failures = failures;
     this.timer = failures ? setTimeout(() => { this.timer = null; this.report(); }, Math.min(30000, 500 * 2 ** failures)) : null;
   }
   report() {
-    if (!this.session || this.sending || this.timer) return;
+    if (!this.session || !this.connected || this.sending || this.timer) return;
     // Compare on this device's clock: every room update refines the offset by
     // a few milliseconds, which is not a change in playback.
     const state = this.host.state(), signature = JSON.stringify(state);
@@ -31,7 +40,7 @@ export class RemoteDisplay {
     this.last = signature;
     if (state.started_at != null) state.started_at += this.clockOffset();
     this.sending = true;
-    this.send(`/v1/remote/displays/${encodeURIComponent(this.id)}/state`, {...state, session, seq:this.seq++, results})
+    this.send('/v1/remote/display/state', {...state, key:this.key, session, seq:this.seq++, results})
       .then(() => { this.failures = 0; }, () => {
         if (this.session !== session) return;
         // Playback calls report() on every tick, so a failure must hold them
@@ -61,13 +70,15 @@ export class RemoteDisplay {
     if (NEEDS_SOUND.has(action) && this.host.locked()) return 'locked';
     if (action === 'pitch' && this.host.pitchUnavailable()) return 'unavailable';
     const extra = {entry_id, position, level, pitch_semitones, waiting};
-    try { return await this.host.run(action, extra) ? 'applied' : 'failed'; }
-    catch { return 'failed'; }
+    try {
+      const result = await this.host.run(action, extra);
+      return typeof result === 'string' ? result : result ? 'applied' : 'failed';
+    } catch { return 'failed'; }
   }
 }
 
 export const REMOTE_ERRORS = {locked:'请先在播放屏上点一次播放', stale:'播放屏已经换到另一首歌', expired:'操作太迟了，请再试一次',
-  unavailable:'播放屏暂时不能升降调', failed:'播放屏没能完成操作', timeout:'播放屏没有响应'};
+  unavailable:'播放屏暂时不能升降调', passed:'已经过了前奏', failed:'播放屏没能完成操作', timeout:'播放屏没有响应'};
 const PLAYING = new Set(['playing','loading','waiting']);
 
 // Presents the chosen display with LocalPlayback's shape, so the existing
@@ -79,6 +90,13 @@ export class RemoteControl {
   }
   get display() { return this.displays.find(display => display.id === this.chosen) || null; }
   get phase() { return this.display?.state.phase || (this.chosen || this.displays.length < 2 ? 'offline' : 'choose'); }
+  get allSkipped() { return Boolean(this.display?.state.all_skipped); }
+  // What a control aims at when pressed. A command that waits its turn must
+  // still find the same display, tab and song, or it goes nowhere.
+  target() {
+    const display = this.display;
+    return display ? {id:display.id, session:display.session, entry_id:this.entry?.id || null} : null;
+  }
   receive({displays}) {
     this.displays = displays;
     // Only the first display is picked automatically. Once chosen, a missing
@@ -129,8 +147,10 @@ export class RemoteControl {
   // Resolves with the display's own answer. Until then the control shows the
   // requested value, and a missing answer puts the real one back.
   async command(action, extra = {}) {
-    const display = this.display;
+    const display = this.display, aim = this.target();
     if (!display) return 'offline';
+    const {target = {...aim, entry_id:extra.entry_id || aim.entry_id}} = extra;
+    if (target?.id !== aim.id || target?.session !== aim.session || target?.entry_id !== aim.entry_id) return 'stale';
     if (action === 'toggle_lead') {
       action = 'lead';
       extra = {level:this.state.levels.lead_vocals > 0 ? 0 : display.state.lead_restore || 1};
@@ -138,9 +158,10 @@ export class RemoteControl {
     const id = this.newId(), started = this.state.started_at === null ? null : Date.now()/1000;
     const patch = {lead:{levels:{...this.state.levels, lead_vocals:Math.max(0, Math.min(1, extra.level))}},
       pitch:{pitch_semitones:extra.pitch_semitones}, seek:{position:extra.position, started_at:started},
+      skip_intro:{position:display.state.intro_start ?? this.position(), started_at:started},
       pause:{position:this.position(), playing:false, started_at:null}}[action] || {};
     const body = {command_id:id, session:display.session, action};
-    if (this.entry) body.entry_id = extra.entry_id || this.entry.id;
+    if (target.entry_id) body.entry_id = target.entry_id;
     if (action === 'lead') body.level = patch.levels.lead_vocals;
     if (action === 'pitch') body.pitch_semitones = extra.pitch_semitones;
     if (action === 'seek') body.position = extra.position;

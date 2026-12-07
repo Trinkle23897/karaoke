@@ -2023,16 +2023,20 @@ for (const outcome of ['recovers', 'stays stuck', 'cancelled']) {
 }
 
 function remoteDisplay({post = async () => {}} = {}) {
-  const ran=[], sent=[], live={entry:'a', locked:false, noPitch:false, position:0, started_at:null, server:100};
-  const display=new RemoteDisplay('tv', async (path,body) => { sent.push({path,...body}); return post(body); }, {
+  const ran=[], sent=[], left=[], live={entry:'a', locked:false, noPitch:false, position:0, started_at:null, server:100};
+  let opened=0;
+  const display=new RemoteDisplay('secret-key', async (path,body) => {
+    if (path.endsWith('/leave')) { left.push(body); return {left:true}; }
+    sent.push({path,...body}); return post(body);
+  }, {
     state:() => ({phase:'playing',entry_id:live.entry,position:live.position,started_at:live.started_at}), entry:() => live.entry, locked:() => live.locked,
     pitchUnavailable:() => live.noPitch,
     run:async action => { ran.push(action); if (action==='next') live.entry='b'; return true; },
-  }, () => live.server - Date.now()/1000);
-  display.start('tab');
-  const receive=(command_id,action,extra={}) => display.receive({command_id,session:'tab',action,entry_id:'a',expires_at:105,...extra});
+  }, () => live.server - Date.now()/1000, () => `o${++opened}`);
+  display.start('tab'); display.resync(); // The event stream registered this session.
+  const receive=(command_id,action,extra={}) => display.receive({command_id,session:display.session,action,entry_id:'a',expires_at:105,...extra});
   const results=() => Object.fromEntries(sent.flatMap(body=>body.results).map(item=>[item.command_id,item.status]));
-  return {display,ran,sent,live,receive,results};
+  return {display,ran,sent,left,live,receive,results};
 }
 const settle = async () => { for (let i=0;i<20;i++) await Promise.resolve(); };
 
@@ -2084,7 +2088,9 @@ test('a display reports only changes, one request at a time, and recovers a drop
   // A reopened connection may have lost this display; it reports again, and
   // toggling the same session off and on must not restart the sequence.
   display.resync(); release(); await settle();
-  display.stop(); display.start('tab'); display.report(); release(); await settle();
+  display.stop(); display.start('tab'); display.report();
+  assert.equal(sent.length,6); // A new session waits for its stream before reporting.
+  display.resync(); release(); await settle();
   assert.deepEqual(sent.map(body=>body.seq),sent.map((_,index)=>index));
   assert.equal(sent.length,7);
   fail=true; display.resync(); await settle();
@@ -2150,15 +2156,69 @@ test('a remote sends absolute values, shows them while waiting, and restores rea
 test('a remote skip of a song still preparing stays a skip when it becomes ready before the display acts', async () => {
   const entries=[{id:'first',job_id:'one',status:'queued'},{id:'second',job_id:'two',status:'completed'}];
   const local=new LocalPlayback(); local.reconcile({entries}); local.command('play',{},entries);
-  const display=new RemoteDisplay('tv', async () => {}, {state:() => ({}), entry:() => local.entry?.id, locked:() => false,
-    pitchUnavailable:() => false, run:async (action,extra) => { local.command(action,extra,entries); return true; }});
+  const display=new RemoteDisplay('secret-key', async () => {}, {state:() => ({}), entry:() => local.entry?.id, locked:() => false,
+    pitchUnavailable:() => false, run:async (action,extra) => { local.command(action,extra,entries); return true; }}, () => 0, () => 'n');
   display.start('s1');
   const {control,receive,tv,sent}=remoteControl();
-  receive(tv({entry_id:'first',job_id:'one',phase:'waiting'}));
+  receive(tv({entry_id:'first',job_id:'one',phase:'waiting'},{session:'s1:n'}));
   void control.command('next',{entry_id:'first',waiting:true});
   entries[0].status='completed'; // Preparation finished while the command was in flight.
   await display.receive({...sent[0],expires_at:Infinity}); await settle();
   assert.equal(local.entry.id,'second'); assert.deepEqual(local.pendingFinishes,[]); // Not recorded as sung.
+});
+
+test('turning remote control off withdraws at once, and turning it on again ignores anything sent meanwhile', async () => {
+  const {display,ran,left,receive}=remoteDisplay();
+  const first=display.session;
+  display.start('tab'); assert.equal(display.session,first); // A reconnection keeps its session.
+  display.stop(); display.stop();
+  assert.deepEqual(left,[{key:'secret-key',session:first}]);
+  display.start('tab');
+  assert.notEqual(display.session,first);
+  await display.receive({command_id:'while-off',session:first,action:'pause',entry_id:'a',expires_at:105});
+  await receive('now','pause');
+  assert.deepEqual(ran,['pause']);
+});
+
+test('a display judges skipping the intro itself and reports when it has already passed', async () => {
+  const {ran,live,receive,results,display}=remoteDisplay();
+  display.host.run=async action => { ran.push(action); return live.passed ? 'passed' : true; };
+  await receive('early','skip_intro');
+  live.passed=true; await receive('late','skip_intro');
+  live.locked=true; await receive('silent','skip_intro');
+  await settle();
+  assert.deepEqual(ran,['skip_intro','skip_intro']);
+  assert.deepEqual(results(),{early:'applied',late:'passed',silent:'locked'});
+});
+
+test('a queued remote step still aims at the display, tab and song it was pressed for', async () => {
+  const {control,receive,tv,sent}=remoteControl();
+  receive(tv({},{id:'one'}),tv({},{id:'two'}));
+  control.select('one');
+  const pressed=control.target();
+  control.select('two');
+  assert.equal(await control.command('pitch',{pitch_semitones:1,target:pressed}),'stale');
+  control.select('one'); receive(tv({entry_id:'L',job_id:'jb'},{id:'one'}),tv({},{id:'two'}));
+  assert.equal(await control.command('pitch',{pitch_semitones:1,target:pressed}),'stale'); // The song changed.
+  receive(tv({},{id:'one',session:'s2'}),tv({},{id:'two'}));
+  assert.equal(await control.command('pitch',{pitch_semitones:1,target:pressed}),'stale'); // Another tab took over.
+  assert.deepEqual(sent,[]);
+});
+
+test('a remote pauses a display waiting for the next song, and sees when every song was skipped', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {control,receive,tv,sent}=remoteControl();
+  receive(tv({phase:'paused',entry_id:null,job_id:null}));
+  assert.equal(control.allSkipped,false);
+  receive(tv({phase:'paused',entry_id:null,job_id:null,all_skipped:true}));
+  assert.equal(control.allSkipped,true);
+  void control.command('pause');
+  assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',action:'pause'});
+  receive(tv({intro_start:18}));
+  void control.command('skip_intro',{entry_id:'a'});
+  assert.deepEqual(sent[1],{path:'/v1/remote/displays/tv/commands',command_id:'c2',session:'s1',action:'skip_intro',entry_id:'a'});
+  assert.equal(control.position(),18);
+  t.mock.timers.tick(3000);
 });
 
 test('changing a remote role reopens the room stream and delivers its extra events', () => {

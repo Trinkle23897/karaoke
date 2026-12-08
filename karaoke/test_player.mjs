@@ -278,12 +278,13 @@ test('the last skipped song can be restored after it becomes ready, pause and re
 });
 
 test('a double tap or a held next button cannot skip a second song', () => {
-  const entries = ['a','b','c'].map(id => ({id,job_id:id,status:'completed'}));
+  const entries = ['a','b','c','d'].map(id => ({id,job_id:id,status:'completed'}));
   const local = new LocalPlayback();
   local.reconcile({entries});
-  const button = {disabled:false};
-  const advance = song => local.command('next',{entry_id:song.id},entries);
-  bindSongButton(button, () => local.entry, advance);
+  const button = {disabled:false}, aims=[];
+  let tab='first';
+  const advance = (song,aimed) => { aims.push(aimed); local.command('next',{entry_id:song.id},entries); };
+  bindSongButton(button, () => local.entry, advance, () => tab);
   for (const timeStamp of [100,250]) {
     button.onpointerdown();
     button.onclick({detail:1,timeStamp});
@@ -293,8 +294,12 @@ test('a double tap or a held next button cannot skip a second song', () => {
   advance(local.entry); // Natural end during the press.
   button.onclick({detail:1,timeStamp:3000});
   assert.equal(local.entry.id,'c');
-  button.onclick({detail:0}); // A fresh keyboard activation.
+  button.onpointerdown(); tab='second'; // Another tab took over during the press.
+  button.onclick({detail:1,timeStamp:6000});
+  assert.equal(local.entry.id,'d');
+  button.onclick({detail:0}); // A fresh keyboard activation aims where it is now.
   assert.equal(local.entry,null);
+  assert.deepEqual(aims,['first',undefined,'first','second']);
 });
 
 test('releasing a progress drag after the song ends cannot seek the next entry for the same recording', () => {
@@ -302,9 +307,10 @@ test('releasing a progress drag after the song ends cannot seek the next entry f
   const local = new LocalPlayback();
   local.reconcile({entries});
   const slider = {value:'148'};
+  let tab='first'; const aims=[];
   const dragging = bindSeek(slider, () => local.entry.id,
     () => { if (!dragging()) slider.value = String(local.position()); },
-    (position,entry_id) => local.command('seek',{position,entry_id},entries));
+    (position,entry_id,aimed) => { aims.push(aimed); local.command('seek',{position,entry_id},entries); }, () => tab);
   slider.onpointerdown();
   slider.value = '75'; slider.oninput();
   local.command('next',{entry_id:'one'},entries);
@@ -316,6 +322,8 @@ test('releasing a progress drag after the song ends cannot seek the next entry f
   assert.equal(local.position(),12);
   slider.onpointerdown(); slider.value = '36'; slider.oninput(); slider.onpointercancel();
   assert.equal(slider.value,'12');
+  slider.onpointerdown(); tab='second'; slider.value = '20'; slider.oninput(); slider.onchange();
+  assert.deepEqual(aims,['first','first']); // The drag keeps the tab it was grabbed on.
 });
 
 let frame;
@@ -2060,6 +2068,20 @@ test('a display runs each remote command once, for the right song, in time, and 
   assert.deepEqual(ran,['next','lead','lead']);
 });
 
+test('a display judges a command again once its sound is ready, so a slow start cannot reach the next song', async () => {
+  const {display,ran,live,receive,results}=remoteDisplay();
+  let ready; display.host.prepare=() => new Promise(done => { ready=done; });
+  const moved=receive('moved','pitch',{pitch_semitones:2});
+  await settle(); live.entry='b'; ready(); await moved; // The song ended while sound started.
+  const late=receive('late','lead',{entry_id:'b',level:.5});
+  await settle(); live.server=106; ready(); await late; // The deadline passed meanwhile.
+  live.server=100; await settle();
+  assert.deepEqual(results(),{moved:'stale',late:'expired'});
+  const off=receive('off','pause',{entry_id:'b'});
+  await settle(); display.stop(); ready(); await off; // Remote control was turned off meanwhile.
+  assert.deepEqual(ran,[]);
+});
+
 test('a display without sound permission refuses to start but still pauses, removes and adjusts levels', async () => {
   const {ran,live,receive,results}=remoteDisplay(); live.locked=true;
   for (const action of ['play','restart','next','seek']) await receive(action,action);
@@ -2205,6 +2227,8 @@ test('a display proves its key only in a registration body, then reopens its str
   fail=false; t.mock.timers.tick(2000); await settle(); // Retry after a failed registration.
   assert.deepEqual(registrations().map(({path,...body})=>body),Array(2).fill({key:'secret-key',session:display.session,name:'Mac'}));
   assert.equal(reconnects,1);
+  display.register(); await settle(); // A restarted server forgot it: prove the key again.
+  assert.equal(registrations().length,3); assert.equal(reconnects,2);
   assert.ok(sent.filter(body=>!body.path.endsWith('/register')).every(body=>!('key' in body))); // Reports carry no key.
   display.stop(); assert.deepEqual(display.role(),{});
 });

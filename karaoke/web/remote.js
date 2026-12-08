@@ -32,10 +32,12 @@ export class RemoteDisplay {
   register() {
     const {session} = this;
     if (!session || this.registering === session) return;
+    // Only one request at a time; the server may forget it again later.
     this.registering = session;
+    const done = () => { if (this.registering === session) this.registering = null; };
     this.send('/v1/remote/display/register', {key:this.key, session, name:this.host.name()}).then(
-      () => { if (this.session === session) this.host.reconnect(); },
-      () => setTimeout(() => { if (this.registering === session) { this.registering = null; this.register(); } }, 2000));
+      () => { done(); if (this.session === session) this.host.reconnect(); },
+      () => setTimeout(() => { if (this.registering === session) { done(); this.register(); } }, 2000));
   }
   // The server forgot or never had this state: a new connection starts over.
   resync() { this.connected = true; this.last = null; this.retrying(0); this.report(); }
@@ -70,7 +72,7 @@ export class RemoteDisplay {
     // Serialise: each command is judged against the song the previous one left.
     return this.queue = this.queue.then(async () => {
       if (this.session !== session) return;
-      const status = this.done.get(command.command_id) || await this.execute(command);
+      const status = this.done.get(command.command_id) || await this.execute(command, session);
       if (this.session !== session) return;
       this.done.set(command.command_id, status);
       if (this.done.size > 64) this.done.delete(this.done.keys().next().value);
@@ -78,16 +80,28 @@ export class RemoteDisplay {
       this.report();
     });
   }
-  async execute({action, entry_id = null, expires_at, position, level, pitch_semitones, waiting}) {
+  // Why this command must not run now, or nothing if it still may.
+  refuse({action, entry_id = null, expires_at}, session) {
+    if (this.session !== session) return 'stale';
     if (Date.now()/1000 + this.clockOffset() > expires_at) return 'expired';
     // Every command names the song it was meant for, the lead level included:
     // a late one must not change the next song. Both empty is waiting to sing.
     if (entry_id !== this.host.entry()) return 'stale';
     if (NEEDS_SOUND.has(action) && this.host.locked()) return 'locked';
     if (action === 'pitch' && this.host.pitchUnavailable()) return 'unavailable';
-    const extra = {entry_id, position, level, pitch_semitones, waiting};
+    return null;
+  }
+  async execute(command, session) {
+    const {action, entry_id = null, position, level, pitch_semitones, waiting} = command;
     try {
-      const result = await this.host.run(action, extra);
+      // Preparing sound takes time, during which the song, the session or
+      // the deadline may pass: judge again right before acting.
+      const early = this.refuse(command, session);
+      if (early) return early;
+      await this.host.prepare?.(action);
+      const late = this.refuse(command, session);
+      if (late) return late;
+      const result = await this.host.run(action, {entry_id, position, level, pitch_semitones, waiting});
       return typeof result === 'string' ? result : result ? 'applied' : 'failed';
     } catch { return 'failed'; }
   }

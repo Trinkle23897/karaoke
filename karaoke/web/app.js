@@ -1265,7 +1265,7 @@ $('play-toggle').onclick = togglePlay;
 for (const [id, step] of [['pitch-down', -1], ['pitch-up', 1]]) {
   $(id).onclick = () => {
     // A press waits for the one before it, but still means this display and song.
-    const target = remote ? remote.target() : undefined;
+    const target = aim();
     pitchRequest = pitchRequest.then(async () => {
       if (!(await activate())) return;
       if (player.pitchError) { toast(player.pitchError.message); return; }
@@ -1297,18 +1297,20 @@ async function retryPreparation(id) {
 function renderNext() {
   $('next-song').disabled = !state.current_id || skipping || (remote && !remote.display) || (finishSending === playback && !queueSyncError);
 }
-bindSongButton($('next-song'), current, async song => {
+// A remote press keeps the display, tab and song it began on.
+const aim = () => remote?.target();
+bindSongButton($('next-song'), current, async (song, target) => {
   skipping = true; renderNext();
-  try { await command('next', {entry_id:song.id, waiting:song.status !== 'completed'}); }
+  try { await command('next', {entry_id:song.id, waiting:song.status !== 'completed', target}); }
   finally { skipping = false; renderNext(); }
-});
+}, aim);
 $('now-song').onclick = () => switchView('player');
-bindSongButton($('transport-restart'), current, song => command('restart', {entry_id:song.id}));
-bindSongButton($('skip-intro'), current, song => {
-  if (remote) return command('skip_intro', {entry_id:song.id});
+bindSongButton($('transport-restart'), current, (song, target) => command('restart', {entry_id:song.id, target}), aim);
+bindSongButton($('skip-intro'), current, (song, target) => {
+  if (remote) return command('skip_intro', {entry_id:song.id, target});
   const position = introSkipTarget();
   if (position !== null) command('seek', {entry_id:song.id, position});
-});
+}, aim);
 $('lead-toggle').onclick = () => command('toggle_lead');
 for (const [id, step] of [['lead-down', -5], ['lead-up', 5]]) {
   $(id).onclick = () => command('lead', {level:(Math.round(state.levels.lead_vocals * 100) + step) / 100});
@@ -1324,7 +1326,7 @@ $('storage-form').onsubmit = async event => {
 };
 const draggingSeek = bindSeek($('seek'), () => state.current_id,
   () => updateTime(player.position() ?? playback.position()),
-  (position, entry_id) => command('seek', {entry_id, position}));
+  (position, entry_id, target) => command('seek', {entry_id, position, target}), aim);
 try { sessionStorage.removeItem('karaokeVolume'); } catch { /* Clearing an obsolete preference is optional. */ }
 const stage = $('player-stage');
 const transport = document.querySelector('.transport'), transportHome = transport.parentElement;
@@ -1479,9 +1481,9 @@ const display = remote ? null : new RemoteDisplay('', (path, body) => request(pa
   name:displayName,
   // The same URL, but the stream must reopen to carry the new cookie.
   reconnect:() => connectEvents(true),
+  // A running context needs no gesture, e.g. to retry after a failed load.
+  prepare:async action => { if (action !== 'remove' && !player.unlocked && !soundLocked()) await player.unlock(); },
   run:async (action, extra) => {
-    // A running context needs no gesture, e.g. to retry after a failed load.
-    if (action !== 'remove' && !player.unlocked && !soundLocked()) await player.unlock();
     if (action !== 'skip_intro') return command(action, extra, false);
     // Judge the intro by where this display is now, not where the remote saw it.
     const position = introSkipTarget();

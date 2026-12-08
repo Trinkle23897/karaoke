@@ -2,14 +2,16 @@
 import {createPitchShift} from './pitch-shift.js';
 import {StemStream} from './stem-stream.js';
 
-export function bindSongButton(button, current, act) {
-  let pressed, lastTap = -Infinity;
-  button.onpointerdown = () => { pressed = current(); };
+// aim() names whatever else the press is for (a remote's display and tab);
+// it is read on press too, so a slow release cannot aim somewhere else.
+export function bindSongButton(button, current, act, aim = () => undefined) {
+  let pressed, aimed, lastTap = -Infinity;
+  button.onpointerdown = () => { pressed = current(); aimed = aim(); };
   button.onkeydown = event => { if (event.repeat && event.key === 'Enter') event.preventDefault(); };
   button.onclick = event => {
-    const song = current();
-    const target = event.detail && pressed ? pressed : song;
-    pressed = null;
+    const song = current(), held = Boolean(event.detail && pressed);
+    const target = held ? pressed : song, at = held ? aimed : aim();
+    pressed = aimed = null;
     if (button.disabled || !target || target.id !== song?.id) return;
     if (event.detail) {
       // Touch browsers can report two taps as separate single clicks.
@@ -17,25 +19,26 @@ export function bindSongButton(button, current, act) {
       lastTap = event.timeStamp;
       if (repeated) return;
     }
-    act(target);
+    act(target, at);
   };
 }
 
 // The slider can outlive a song. Commit only to the entry the user grabbed.
-export function bindSeek(input, currentId, refresh, commit) {
+export function bindSeek(input, currentId, refresh, commit, aim = () => undefined) {
   let gesture;
   const dragging = () => Boolean(gesture && gesture.id === currentId());
   const cancel = () => { gesture = null; refresh(); };
-  input.onpointerdown = () => { gesture = {id:currentId()}; };
+  const grab = () => ({id:currentId(), aim:aim()});
+  input.onpointerdown = () => { gesture = grab(); };
   input.oninput = () => {
-    gesture ??= {id:currentId()}; // Keyboard and assistive input.
+    gesture ??= grab(); // Keyboard and assistive input.
     refresh();
   };
   input.onchange = () => {
     if (!dragging()) return cancel();
-    const {id} = gesture;
+    const {id, aim:at} = gesture;
     gesture = null;
-    commit(Number(input.value), id);
+    commit(Number(input.value), id, at);
   };
   input.onpointercancel = input.onblur = cancel;
   input.onpointerup = () => {

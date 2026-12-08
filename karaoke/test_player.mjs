@@ -1,6 +1,6 @@
 import test, {beforeEach} from 'node:test';
 import assert from 'node:assert/strict';
-import {Player, bindSeek, bindSongButton} from './web/player.js';
+import {Player, bindAimedButton, bindSeek, bindSongButton} from './web/player.js';
 import {RemoteControl, RemoteDisplay} from './web/remote.js';
 import {isStaleRoomSnapshot, applyRoomPatch, LocalPlayback, PlaybackTabs, RoomEvents, queueToTop, queueTopCandidates, preparationRetry} from './web/room-state.js';
 
@@ -300,6 +300,19 @@ test('a double tap or a held next button cannot skip a second song', () => {
   button.onclick({detail:0}); // A fresh keyboard activation aims where it is now.
   assert.equal(local.entry,null);
   assert.deepEqual(aims,['first',undefined,'first','second']);
+});
+
+test('a remote step or level button keeps the target it was pressed on, and every tap counts', () => {
+  const button={}, aims=[];
+  let tab='first';
+  bindAimedButton(button, (event, aimed) => aims.push(aimed), () => tab);
+  button.onpointerdown(); tab='second'; // The display changed song during the press.
+  button.onclick({detail:1});
+  button.onpointerdown(); button.onclick({detail:2}); // A quick second tap still steps.
+  button.onpointerdown(); tab='third'; // A press slides off the button and is abandoned.
+  button.onclick({detail:0}); // A keyboard activation aims where it is now.
+  tab='fourth'; button.onclick({detail:1}); // A click with no press of its own.
+  assert.deepEqual(aims,['first','second','third','fourth']);
 });
 
 test('releasing a progress drag after the song ends cannot seek the next entry for the same recording', () => {
@@ -2206,7 +2219,7 @@ test('turning remote control off withdraws at once, and turning it on again igno
   const {display,ran,left,receive}=remoteDisplay();
   const first=display.session;
   display.start('tab'); assert.equal(display.session,first); // A reconnection keeps its session.
-  display.stop(); display.stop();
+  display.stop(); display.stop(); await settle();
   assert.deepEqual(left,[{session:first}]); // The cookie names the display; the key stays home.
   display.start('tab');
   assert.notEqual(display.session,first);
@@ -2217,9 +2230,9 @@ test('turning remote control off withdraws at once, and turning it on again igno
 
 test('a display proves its key only in a registration body, then reopens its stream', async t => {
   t.mock.timers.enable({apis:['setTimeout']});
-  let fail=true, reconnects=0;
+  let fail=true, reconnects=0; const stuck=[];
   const {display,sent}=remoteDisplay({post:async body => { if (body.key && fail) throw new Error('offline'); }});
-  display.host.name=() => 'Mac'; display.host.reconnect=() => reconnects++;
+  display.host.name=() => 'Mac'; display.host.reconnect=() => reconnects++; display.host.stuck=reason => stuck.push(reason);
   assert.deepEqual(display.role(),{display_session:display.session});
   display.register(); display.register(); await settle();
   const registrations=() => sent.filter(body=>body.path.endsWith('/register'));
@@ -2227,10 +2240,77 @@ test('a display proves its key only in a registration body, then reopens its str
   fail=false; t.mock.timers.tick(2000); await settle(); // Retry after a failed registration.
   assert.deepEqual(registrations().map(({path,...body})=>body),Array(2).fill({key:'secret-key',session:display.session,name:'Mac'}));
   assert.equal(reconnects,1);
-  display.register(); await settle(); // A restarted server forgot it: prove the key again.
+  display.resync(); // The reopened stream knows the display.
+  display.register(); await settle(); // A restarted server forgot it: prove the key again at once.
   assert.equal(registrations().length,3); assert.equal(reconnects,2);
   assert.ok(sent.filter(body=>!body.path.endsWith('/register')).every(body=>!('key' in body))); // Reports carry no key.
+  // The browser keeps no cookie, so the stream asks again after every success:
+  // each registration waits longer, and the display stops after a few.
+  for (const wait of [2000,4000,8000]) {
+    display.register(); await settle();
+    t.mock.timers.tick(wait-1); await settle();
+    const before=registrations().length;
+    t.mock.timers.tick(1); await settle();
+    assert.equal(registrations().length,before+1);
+  }
+  assert.deepEqual(stuck,[]);
+  display.register(); display.register(); t.mock.timers.tick(60000); await settle();
+  assert.equal(registrations().length,6); assert.equal(stuck.length,1); assert.match(display.stuck,/Cookie/);
+  display.resync(); // Connected after all: no longer shown as stuck.
+  assert.equal(display.stuck,false); assert.deepEqual(stuck.slice(1),[null]);
+  display.stop(); display.start('tab'); assert.equal(display.stuck,false); // Turning it off and on tries again.
+  display.register(); await settle();
+  assert.equal(registrations().length,7);
+  // A registration the server refuses is not retried; a server error is.
+  display.stop(); display.start('tab');
+  const failing={status:500};
+  display.send=async (path,body) => { sent.push({path,...body}); throw Object.assign(new Error('服务暂时不可用'),failing); };
+  display.register(); await settle(); t.mock.timers.tick(2000); await settle();
+  assert.equal(registrations().length,9); assert.equal(display.stuck,false);
+  failing.status=422; t.mock.timers.tick(2000); await settle();
+  assert.equal(registrations().length,10); assert.equal(display.stuck,'服务暂时不可用');
+  t.mock.timers.tick(60000); await settle();
+  assert.equal(registrations().length,10);
   display.stop(); assert.deepEqual(display.role(),{});
+});
+
+test('a display the server forgot while its stream stayed open registers again at once', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let forgotten=true, reconnects=0;
+  const {display,sent,receive}=remoteDisplay({post:async body => {
+    if (!body.key && forgotten) throw Object.assign(new Error('播放屏已断开'),{status:404});
+  }});
+  display.host.name=() => 'Mac'; display.host.reconnect=() => reconnects++;
+  await receive('kept','pause'); await settle();
+  const registrations=() => sent.filter(body=>body.path.endsWith('/register'));
+  assert.equal(registrations().length,1); assert.equal(reconnects,1); assert.equal(display.connected,false);
+  const reports=sent.filter(body=>body.path.endsWith('/state')).length;
+  display.report(); await settle();
+  assert.equal(sent.filter(body=>body.path.endsWith('/state')).length,reports); // Silent until the stream is back.
+  forgotten=false; display.resync(); await settle();
+  assert.deepEqual(sent.at(-1).results,[{command_id:'kept',status:'applied'}]); // Nothing answered is lost.
+});
+
+test('a late registration for an older opt-in never replaces the newer one', async () => {
+  const answers=[];
+  const {display,sent,left}=remoteDisplay({post:body => body.key ? new Promise(resolve => answers.push(resolve)) : undefined});
+  let reconnects=0;
+  display.host.name=() => 'Mac'; display.host.reconnect=() => reconnects++;
+  const first=display.session, registered=() => sent.filter(body=>body.path.endsWith('/register')).map(body=>body.session);
+  display.register(); await settle();
+  display.stop(); display.start('tab'); display.register(); await settle();
+  // The leave and the new registration wait for the first answer.
+  assert.deepEqual(registered(),[first]); assert.deepEqual(left,[]);
+  answers.shift()(); await settle();
+  assert.deepEqual(left,[{session:first}]);
+  assert.deepEqual(registered(),[first,display.session]);
+  assert.equal(reconnects,0); // The old answer does not reopen the stream.
+  answers.shift()(); await settle();
+  assert.equal(reconnects,1);
+  // A registration still waiting when remote control is turned off is never sent.
+  display.stop(); display.start('tab'); const third=display.session;
+  display.register(); display.stop(); await settle();
+  assert.ok(!registered().includes(third));
 });
 
 test('a display judges skipping the intro itself and reports when it has already passed', async () => {
@@ -2271,6 +2351,9 @@ test('a remote pauses a display waiting for the next song, and sees when every s
   assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',action:'pause'});
   receive(tv({phase:'paused',playing:false,entry_id:null,job_id:null,all_skipped:true},{results:[{command_id:'c1',status:'applied'}]}));
   assert.equal(control.toggleAction(),'play');
+  // A display whose media failed to load still means to play, but its button retries.
+  receive(tv({phase:'error',playing:true}));
+  assert.equal(control.state.playing,false); assert.equal(control.toggleAction(),'play');
   receive(tv({intro_start:18}));
   void control.command('skip_intro',{entry_id:'a'});
   assert.deepEqual(sent[1],{path:'/v1/remote/displays/tv/commands',command_id:'c2',session:'s1',action:'skip_intro',entry_id:'a'});

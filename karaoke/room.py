@@ -314,7 +314,9 @@ class RemoteHub:
 
     def offline(self, display):
         # Changing songs reopens the event stream, which is not going offline.
-        # Each reconnection cancels the countdown, so only the last one counts.
+        # Each reconnection or new countdown cancels the last, so only one runs.
+        if display.timer:
+            display.timer.cancel()
         display.timer = asyncio.get_running_loop().call_later(self.GRACE, self.forget, display)
 
     def disconnect(self, display, queue):

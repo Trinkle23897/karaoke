@@ -237,6 +237,6 @@ body[data-view="player"] .workspace{
 /* Who controls this player, or which player this page controls. */
 .player-tools{display:flex;align-items:center;gap:8px;flex-shrink:0}
 .remote-toggle{min-height:44px;padding:0 12px;border-radius:8px;font-size:13px;color:var(--muted);white-space:nowrap}
-.remote-toggle:hover{background:var(--panel)}.remote-toggle[aria-pressed="true"]{color:var(--gold)}
+.remote-toggle:hover{background:var(--panel)}.remote-toggle[aria-pressed="true"]{color:var(--gold)}.remote-toggle.is-stuck{color:var(--red)}
 .remote-target{max-width:200px;min-height:44px;padding:6px 10px;border:0;border-right:10px solid transparent;border-radius:8px;background:var(--panel);color:var(--text);font:inherit;font-size:13px}
 .is-remote .screen-cover p{margin:0;font-size:16px;color:#fff}

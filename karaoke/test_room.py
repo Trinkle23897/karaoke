@@ -1750,6 +1750,9 @@ def test_a_reconnection_cancels_the_earlier_offline_countdown(tmp_path, monkeypa
     hub = room.remote
 
     async def check():
+        hub.register(KEY, 'tab', 'Mac')
+        await asyncio.sleep(.04)
+        # A lost answer makes the display register again before its stream opens.
         token = hub.register(KEY, 'tab', 'Mac')
         for _ in range(2):  # Change songs twice: disconnect, reconnect, disconnect.
             stream = RemoteStream(room, display=(token, 'tab'))

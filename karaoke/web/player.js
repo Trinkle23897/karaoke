@@ -2,16 +2,26 @@
 import {createPitchShift} from './pitch-shift.js';
 import {StemStream} from './stem-stream.js';
 
-// aim() names whatever else the press is for (a remote's display and tab);
-// it is read on press too, so a slow release cannot aim somewhere else.
-export function bindSongButton(button, current, act, aim = () => undefined) {
-  let pressed, aimed, lastTap = -Infinity;
-  button.onpointerdown = () => { pressed = current(); aimed = aim(); };
-  button.onkeydown = event => { if (event.repeat && event.key === 'Enter') event.preventDefault(); };
+// aim() names whatever else the press is for (a remote's display, tab and
+// song); it is read on press, so a slow release cannot aim somewhere else.
+// A keyboard or assistive click has no press, so it aims where it is now.
+export function bindAimedButton(button, act, aim, press = () => {}) {
+  let held = false, aimed;
+  button.onpointerdown = () => { held = true; aimed = aim(); press(); };
   button.onclick = event => {
-    const song = current(), held = Boolean(event.detail && pressed);
-    const target = held ? pressed : song, at = held ? aimed : aim();
-    pressed = aimed = null;
+    const at = held && event.detail ? aimed : aim();
+    held = false; aimed = undefined;
+    act(event, at);
+  };
+}
+
+// A song button acts only on the song it was pressed on, once per tap.
+export function bindSongButton(button, current, act, aim = () => undefined) {
+  let pressed, lastTap = -Infinity;
+  button.onkeydown = event => { if (event.repeat && event.key === 'Enter') event.preventDefault(); };
+  bindAimedButton(button, (event, at) => {
+    const song = current(), target = event.detail && pressed ? pressed : song;
+    pressed = null;
     if (button.disabled || !target || target.id !== song?.id) return;
     if (event.detail) {
       // Touch browsers can report two taps as separate single clicks.
@@ -20,7 +30,7 @@ export function bindSongButton(button, current, act, aim = () => undefined) {
       if (repeated) return;
     }
     act(target, at);
-  };
+  }, aim, () => { pressed = current(); });
 }
 
 // The slider can outlive a song. Commit only to the entry the user grabbed.

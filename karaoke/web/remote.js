@@ -1,6 +1,12 @@
 // A display owns its playback and opts in. A remote only asks; it never plays,
 // and a command that is late, repeated or meant for another song does nothing.
 const NEEDS_SOUND = new Set(['play','restart','next','seek','skip_intro']);
+// Registrations that succeed while the stream still asks for one mean the
+// browser keeps no cookie: wait longer each time, then stop and say so.
+const REGISTRATIONS = 4;
+const COOKIE_HINT = '浏览器没有保存本站 Cookie，允许后关掉再打开遥控';
+// The server refused the registration itself; asking again cannot help.
+const refused = error => error?.status >= 400 && error.status < 500 && ![408, 429].includes(error.status);
 
 export class RemoteDisplay {
   // key is this display's secret: the server derives the public ID from it.
@@ -8,7 +14,8 @@ export class RemoteDisplay {
   // for the event stream and reports, so no URL or access log holds the key.
   // send(path, body) posts; host exposes the live performance of this tab.
   constructor(key, send, host, clockOffset = () => 0, nonce = () => Math.random().toString(36).slice(2, 10)) {
-    Object.assign(this, {key, send, host, clockOffset, nonce, seq:0, failures:0, results:[], done:new Map(), queue:Promise.resolve()});
+    Object.assign(this, {key, send, host, clockOffset, nonce, seq:0, failures:0, results:[], done:new Map(), queue:Promise.resolve(),
+      posting:Promise.resolve()});
   }
   // tab is the playback session. Each opt-in gets a session of its own, so a
   // command sent while remote control was off can never run after it is on.
@@ -18,12 +25,20 @@ export class RemoteDisplay {
     // seq keeps rising: the server may still hold this session's last report.
     this.session = tab ? `${tab}:${this.nonce()}` : null; this.results = []; this.done.clear();
     // Report once the server confirms this session's stream, not before.
-    this.connected = false; this.last = null; this.retrying(0);
+    this.connected = false; this.last = null; this.retrying(0); this.unconfirmed = 0; this.stuck = false;
   }
   stop() {
     // Withdraw at once rather than waiting out the reconnection grace.
-    if (this.session) this.send('/v1/remote/display/leave', {session:this.session}).catch(() => {});
+    const {session} = this;
+    if (session) this.post(() => this.send('/v1/remote/display/leave', {session})).catch(() => {});
     this.start(null);
+  }
+  // Registering and leaving go one at a time: a late answer for an older
+  // session must never replace a newer one on the server.
+  post(request) {
+    const sent = this.posting.then(request);
+    this.posting = sent.catch(() => {});
+    return sent;
   }
   // The event stream's query: the session only, never the key.
   role() { return this.session ? {display_session:this.session} : {}; }
@@ -31,16 +46,36 @@ export class RemoteDisplay {
   // or a long disconnection): prove the key, then reopen the stream.
   register() {
     const {session} = this;
-    if (!session || this.registering === session) return;
+    if (!session || this.registering === session || this.stuck) return;
+    if (this.unconfirmed >= REGISTRATIONS) { this.giveUp(COOKIE_HINT); return; }
     // Only one request at a time; the server may forget it again later.
     this.registering = session;
     const done = () => { if (this.registering === session) this.registering = null; };
-    this.send('/v1/remote/display/register', {key:this.key, session, name:this.host.name()}).then(
-      () => { done(); if (this.session === session) this.host.reconnect(); },
-      () => setTimeout(() => { if (this.registering === session) { done(); this.register(); } }, 2000));
+    const attempt = () => this.post(async () => {
+      if (this.session !== session) return false;
+      await this.send('/v1/remote/display/register', {key:this.key, session, name:this.host.name()});
+      return true;
+    }).then(
+      sent => {
+        done();
+        if (!sent || this.session !== session) return;
+        this.unconfirmed++; this.host.reconnect();
+      },
+      error => {
+        if (refused(error) && this.session === session) { done(); this.giveUp(error.message); return; }
+        setTimeout(() => { if (this.registering === session) { done(); this.register(); } }, 2000);
+      });
+    if (this.unconfirmed) setTimeout(attempt, 1000 * 2 ** this.unconfirmed);
+    else attempt();
   }
+  // Stop registering until remote control is turned off and on again.
+  giveUp(reason) { this.stuck = reason; this.host.stuck?.(reason); }
   // The server forgot or never had this state: a new connection starts over.
-  resync() { this.connected = true; this.last = null; this.retrying(0); this.report(); }
+  resync() {
+    this.connected = true; this.last = null; this.retrying(0); this.unconfirmed = 0;
+    if (this.stuck) { this.stuck = false; this.host.stuck?.(null); } // Connected after all.
+    this.report();
+  }
   retrying(failures) {
     clearTimeout(this.timer);
     this.failures = failures;
@@ -57,11 +92,14 @@ export class RemoteDisplay {
     if (state.started_at != null) state.started_at += this.clockOffset();
     this.sending = true;
     this.send('/v1/remote/display/state', {...state, session, seq:this.seq++, results})
-      .then(() => { this.failures = 0; }, () => {
+      .then(() => { this.failures = 0; }, error => {
         if (this.session !== session) return;
+        this.results.unshift(...results); this.last = null;
+        // The server forgot this display while its stream stayed open, e.g.
+        // another tab took the key over: prove it again rather than wait.
+        if (error?.status === 404) { this.connected = false; this.register(); return; }
         // Playback calls report() on every tick, so a failure must hold them
         // off. Reopening the event stream resyncs without waiting.
-        this.results.unshift(...results); this.last = null;
         this.retrying(this.failures + 1);
       })
       .then(() => { this.sending = false; this.report(); });
@@ -107,7 +145,7 @@ export class RemoteDisplay {
   }
 }
 
-export const REMOTE_ERRORS = {locked:'请先在播放屏上点一次播放', stale:'播放屏已经换到另一首歌', expired:'操作太迟了，请再试一次',
+export const REMOTE_ERRORS = {offline:'没有连上播放屏', locked:'请先在播放屏上点一次播放', stale:'播放屏已经换到另一首歌', expired:'操作太迟了，请再试一次',
   unavailable:'播放屏暂时不能升降调', passed:'已经过了前奏', failed:'播放屏没能完成操作', timeout:'播放屏尚未确认，已显示它的实际状态'};
 
 // Presents the chosen display with LocalPlayback's shape, so the existing
@@ -149,7 +187,8 @@ export class RemoteControl {
   }
   view(state) {
     // Intent, not sound: a display without sound can still be asked to pause.
-    return {playing:Boolean(state?.playing), position:state?.position || 0,
+    // A failed load is not playing, though: its play button retries.
+    return {playing:Boolean(state?.playing) && state.phase !== 'error', position:state?.position || 0,
       started_at:state?.started_at == null ? null : state.started_at - this.clockOffset(),
       levels:{instrumental:1, backing_vocals:1, lead_vocals:state?.lead || 0}, pitch_semitones:state?.pitch || 0};
   }

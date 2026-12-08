@@ -1,4 +1,4 @@
-import { Player, bindSeek, bindSongButton } from './player.js';
+import { Player, bindAimedButton, bindSeek, bindSongButton } from './player.js';
 import { mountPreview } from './preview.js';
 import { RemoteControl, RemoteDisplay, REMOTE_ERRORS } from './remote.js';
 import { isStaleRoomSnapshot, LocalPlayback, PlaybackTabs, RoomEvents, queueToTop, queueTopCandidates, preparationRetry } from './room-state.js';
@@ -95,7 +95,8 @@ async function request(path, body, timeout = 0) {
     const response = await fetch(path, {signal:controller.signal, ...(body ?
       {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {})});
     const data = await response.json();
-    if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '请求没有成功，请检查输入后重试');
+    if (!response.ok) throw Object.assign(new Error(typeof data.detail === 'string' ? data.detail : '请求没有成功，请检查输入后重试'),
+      {status:response.status});
     return data;
   } finally { clearTimeout(timer); }
 }
@@ -195,8 +196,10 @@ function updateRemoteCover(song) {
 }
 
 function renderRemoteToggle() {
-  const {enabled} = displaySettings();
-  $('remote-toggle').textContent = `遥控：${enabled ? '开' : '关'}`;
+  const {enabled} = displaySettings(), stuck = enabled && display?.stuck;
+  $('remote-toggle').textContent = `遥控：${stuck ? '未连上' : enabled ? '开' : '关'}`;
+  $('remote-toggle').title = stuck || '允许同一网络的手机或平板控制这里的播放';
+  $('remote-toggle').classList.toggle('is-stuck', Boolean(stuck));
   $('remote-toggle').setAttribute('aria-pressed', String(enabled));
 }
 
@@ -888,7 +891,7 @@ function updateTransport() {
   $('player-elapsed').innerHTML = preparationElapsedHTML(song) || lyricNote(song);
   const playing = playingHere();
   $('play-icon').setAttribute('href', playing ? '#i-pause' : '#i-play');
-  $('play-toggle').setAttribute('aria-label', playing ? '暂停' : playback.allSkipped ? '唱已跳过的歌' : '播放');
+  $('play-toggle').setAttribute('aria-label', playing ? '暂停' : playback.allSkipped ? '唱已跳过的歌' : remote?.phase === 'error' ? '重试加载' : '播放');
   $('play-toggle').disabled = !song && !state.playing && !playback.allSkipped;
   renderNext();
   $('transport-restart').disabled = $('seek').disabled = song?.status !== 'completed';
@@ -1101,8 +1104,8 @@ async function activate() {
   return true;
 }
 
-async function togglePlay() {
-  if (remote) { await command(remote.toggleAction()); return; }
+async function togglePlay(target) {
+  if (remote) { await command(remote.toggleAction(), {target}); return; }
   const wasUnlocked = tabs.owns() && player.unlocked;
   // Pause is an intent change, not a request to reactivate the audio device.
   if (state.playing && wasUnlocked) { await command('pause'); return; }
@@ -1261,18 +1264,19 @@ $('history-list').onclick = async event => {
   try { await addVideo(song, {repeat:true}); }
   finally { button.disabled = false; }
 };
-$('play-toggle').onclick = togglePlay;
+// A remote press keeps the display, tab and song it began on.
+const aim = () => remote?.target();
+bindAimedButton($('play-toggle'), (event, target) => togglePlay(target), aim);
 for (const [id, step] of [['pitch-down', -1], ['pitch-up', 1]]) {
-  $(id).onclick = () => {
-    // A press waits for the one before it, but still means this display and song.
-    const target = aim();
+  // A press waits for the one before it, but still means this display and song.
+  bindAimedButton($(id), (event, target) => {
     pitchRequest = pitchRequest.then(async () => {
       if (!(await activate())) return;
       if (player.pitchError) { toast(player.pitchError.message); return; }
       const pitch = Math.max(-6, Math.min(6, (state.pitch_semitones || 0) + step));
       await command('pitch', {pitch_semitones:pitch, target});
     });
-  };
+  }, aim);
 }
 $('screen-start').onclick = async () => {
   if (!(await activate())) return;
@@ -1297,8 +1301,6 @@ async function retryPreparation(id) {
 function renderNext() {
   $('next-song').disabled = !state.current_id || skipping || (remote && !remote.display) || (finishSending === playback && !queueSyncError);
 }
-// A remote press keeps the display, tab and song it began on.
-const aim = () => remote?.target();
 bindSongButton($('next-song'), current, async (song, target) => {
   skipping = true; renderNext();
   try { await command('next', {entry_id:song.id, waiting:song.status !== 'completed', target}); }
@@ -1311,10 +1313,9 @@ bindSongButton($('skip-intro'), current, (song, target) => {
   const position = introSkipTarget();
   if (position !== null) command('seek', {entry_id:song.id, position});
 }, aim);
-$('lead-toggle').onclick = () => command('toggle_lead');
-for (const [id, step] of [['lead-down', -5], ['lead-up', 5]]) {
-  $(id).onclick = () => command('lead', {level:(Math.round(state.levels.lead_vocals * 100) + step) / 100});
-}
+bindAimedButton($('lead-toggle'), (event, target) => command('toggle_lead', {target}), aim);
+for (const [id, step] of [['lead-down', -5], ['lead-up', 5]])
+  bindAimedButton($(id), (event, target) => command('lead', {level:(Math.round(state.levels.lead_vocals * 100) + step) / 100, target}), aim);
 $('storage-form').onsubmit = async event => {
   event.preventDefault();
   $('storage-save').disabled = true;
@@ -1481,9 +1482,11 @@ const display = remote ? null : new RemoteDisplay('', (path, body) => request(pa
   name:displayName,
   // The same URL, but the stream must reopen to carry the new cookie.
   reconnect:() => connectEvents(true),
+  stuck:reason => { renderRemoteToggle(); if (reason) toast(`遥控没连上：${reason}`); },
   // A running context needs no gesture, e.g. to retry after a failed load.
   prepare:async action => { if (action !== 'remove' && !player.unlocked && !soundLocked()) await player.unlock(); },
   run:async (action, extra) => {
+    if (action === 'play') loadError = ''; // Like 重试加载 here: play again after a failed load.
     if (action !== 'skip_intro') return command(action, extra, false);
     // Judge the intro by where this display is now, not where the remote saw it.
     const position = introSkipTarget();

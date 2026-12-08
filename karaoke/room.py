@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import secrets
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
@@ -50,8 +51,11 @@ class RoomCommand(BaseModel):
 
 REMOTE_ID = r'^[\w.:-]{1,80}$'
 # A display's own secret; its public ID is derived from it, so a remote that
-# can see the ID can neither report as that display nor take the ID over.
+# can see the ID can neither report as that display nor take the ID over. The
+# key travels only in a registration body; streams and reports use a cookie
+# that lasts as long as the session, so no URL or access log carries it.
 REMOTE_KEY = r'^[\w-]{16,80}$'
+REMOTE_COOKIE = 'karaoke_display'
 
 
 def remote_id(key):
@@ -73,8 +77,8 @@ class RemoteCommand(BaseModel):
 
     @model_validator(mode='after')
     def complete(self):
-        # Waiting to sing has no song: play keeps waiting and pause stops. The
-        # display still refuses either once a song has arrived.
+        # Waiting to sing has no song: play keeps waiting, pause stops, and the
+        # lead level carries over. The display refuses each once a song arrives.
         if self.entry_id is None and self.action not in ('play', 'pause', 'lead'):
             raise ValueError('entry_id is required')
         value = dict(seek='position', lead='level', pitch='pitch_semitones').get(self.action)
@@ -91,9 +95,10 @@ class RemoteResult(BaseModel):
 
 class RemoteState(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    key: str = Field(pattern=REMOTE_KEY)
     session: str = Field(pattern=REMOTE_ID)
     seq: int = Field(ge=0)
+    # The display's intent, apart from whether its browser can make sound now.
+    playing: bool = False
     phase: Literal['locked', 'idle', 'waiting', 'loading', 'playing', 'paused', 'error']
     entry_id: str | None = Field(default=None, max_length=80)
     job_id: str | None = Field(default=None, max_length=80)
@@ -107,9 +112,15 @@ class RemoteState(BaseModel):
     results: list[RemoteResult] = Field(default=[], max_length=32)
 
 
-class RemoteLeave(BaseModel):
+class RemoteRegister(BaseModel):
     model_config = ConfigDict(extra='forbid')
     key: str = Field(pattern=REMOTE_KEY)
+    session: str = Field(pattern=REMOTE_ID)
+    name: str = Field(default='播放屏', min_length=1, max_length=40)
+
+
+class RemoteLeave(BaseModel):
+    model_config = ConfigDict(extra='forbid')
     session: str = Field(pattern=REMOTE_ID)
 
 
@@ -233,6 +244,8 @@ class RoomFeed:
 class RemoteDisplay:
     session: str
     name: str
+    ident: str = ''
+    token: str = ''
     streams: set = field(default_factory=set)
     mailbox: list = field(default_factory=list)
     seq: int = -1
@@ -250,7 +263,7 @@ class RemoteHub:
     EXPIRES, GRACE, LIMIT = 5, 3, 16
 
     def __init__(self):
-        self.displays, self.watchers, self.version = {}, set(), 0
+        self.displays, self.tokens, self.watchers, self.version = {}, {}, set(), 0
 
     @staticmethod
     def wake(queues):
@@ -262,40 +275,58 @@ class RemoteHub:
         self.version += 1
         self.wake(self.watchers)
 
-    def connect(self, display_id, session, name, queue):
+    def register(self, key, session, name):
+        """Prove the key and get a cookie token for this session's stream and reports."""
+        display_id = remote_id(key)
         display = self.displays.get(display_id)
         if display is None or display.session != session:
             # A tab handover or a new opt-in starts over; older commands die with it.
             if display:
-                self.forget(display_id, display)
-            display = self.displays[display_id] = RemoteDisplay(session, name)
+                self.forget(display)
+            display = self.displays[display_id] = RemoteDisplay(session, name, display_id)
             self.changed()
+        display.name = name
+        self.tokens.pop(display.token, None)
+        display.token = secrets.token_urlsafe(24)
+        self.tokens[display.token] = display
+        if not display.streams:
+            self.offline(display)  # A registration that never connects does not linger.
+        return display.token
+
+    def connect(self, token, session, queue):
+        """The registered display for this cookie and session, or None to register again."""
+        display = self.tokens.get(token or '')
+        if display is None or display.session != session:
+            return None
         if display.timer:
             display.timer.cancel()
             display.timer = None
-        display.name = name
         display.streams.add(queue)
         return display
 
-    def forget(self, display_id, display):
+    def forget(self, display):
         if display.timer:
             display.timer.cancel()
-        if self.displays.get(display_id) is display:
-            del self.displays[display_id]
+        self.tokens.pop(display.token, None)
+        if self.displays.get(display.ident) is display:
+            del self.displays[display.ident]
             self.changed()
 
-    def disconnect(self, display_id, display, queue):
-        display.streams.discard(queue)
+    def offline(self, display):
         # Changing songs reopens the event stream, which is not going offline.
         # Each reconnection cancels the countdown, so only the last one counts.
-        if not display.streams and self.displays.get(display_id) is display:
-            display.timer = asyncio.get_running_loop().call_later(self.GRACE, self.forget, display_id, display)
+        display.timer = asyncio.get_running_loop().call_later(self.GRACE, self.forget, display)
 
-    def leave(self, display_id, session):
+    def disconnect(self, display, queue):
+        display.streams.discard(queue)
+        if not display.streams and self.displays.get(display.ident) is display:
+            self.offline(display)
+
+    def leave(self, token, session):
         """Turning remote control off withdraws at once, with every pending command."""
-        display = self.displays.get(display_id)
+        display = self.tokens.get(token or '')
         if display and display.session == session:
-            self.forget(display_id, display)
+            self.forget(display)
 
     def find(self, display_id, session):
         display = self.displays.get(display_id)
@@ -315,12 +346,15 @@ class RemoteHub:
         display.mailbox.append(dict(command.model_dump(exclude_none=True), expires_at=now+self.EXPIRES))
         self.wake(display.streams)
 
-    def report(self, state):
-        display_id = remote_id(state.key)
-        display = self.find(display_id, state.session)
+    def report(self, token, state):
+        display = self.tokens.get(token or '')
+        if display is None:
+            raise HTTPException(404, '播放屏已断开')
+        if display.session != state.session:
+            raise HTTPException(409, '播放屏已换到另一个标签页')
         if state.seq <= display.seq:
             raise HTTPException(409, '播放状态已过期')
-        data = state.model_dump(exclude={'key', 'session', 'seq', 'results'})
+        data = state.model_dump(exclude={'session', 'seq', 'results'})
         results = [result.model_dump() for result in state.results]
         done = {result['command_id'] for result in results}
         display.mailbox = [item for item in display.mailbox if item['command_id'] not in done]
@@ -479,15 +513,21 @@ class Room:
 
         previous, watched, sent = None, None, set()
         queue = asyncio.Queue(maxsize=1)
+        # display is (cookie token, session). The page learns once whether the
+        # server knows it: ready to report, or asked to prove its key first.
         registered = self.remote.connect(*display, queue) if display else None
+        announce = bool(display)
         if watch:
             self.remote.watchers.add(queue)
 
         def snapshot():
-            nonlocal previous, watched
+            nonlocal previous, watched, announce
             frame = self.feed.frame(previous, leased)
             previous = self.feed.generation
             yield from frame
+            if announce:
+                announce = False
+                yield f'event: remote_{"ready" if registered else "register"}\ndata: {{}}\n\n'.encode()
             if registered:
                 yield from self.remote.commands(registered, sent)
             if watch and watched != self.remote.version:
@@ -501,8 +541,8 @@ class Room:
         finally:
             await stream.aclose()
             self.remote.watchers.discard(queue)
-            if display and registered:
-                self.remote.disconnect(display[0], registered, queue)
+            if registered:
+                self.remote.disconnect(registered, queue)
             if leased:
                 self.store.cache.release(leased)
             if playing:

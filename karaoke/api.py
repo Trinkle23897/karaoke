@@ -22,9 +22,9 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import Cookie, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -51,11 +51,12 @@ from .job_schema import (
 from .job_schema import retry_fields as source_retry_fields
 from .lyric_availability import LyricAvailability
 from .room import (
+    REMOTE_COOKIE,
     REMOTE_ID,
-    REMOTE_KEY,
     AddSong,
     RemoteCommand,
     RemoteLeave,
+    RemoteRegister,
     RemoteState,
     Room,
     RoomCommand,
@@ -966,25 +967,31 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
 
     @app.get('/v1/room/events')
     async def room_events(job_id: str | None = None, playing_entry_id: str | None = None,
-                          display_key: str | None = Query(default=None, pattern=REMOTE_KEY),
                           display_session: str | None = Query(default=None, pattern=REMOTE_ID),
-                          display_name: str = Query(default='播放屏', min_length=1, max_length=40),
-                          watch: bool = False):
-        if bool(display_key) != bool(display_session) or (watch and display_key):
-            raise HTTPException(422, '播放屏需要密钥和会话，且不能同时是遥控')
-        display = (remote_id(display_key), display_session, display_name) if display_key else None
+                          watch: bool = False, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
+        if watch and display_session:
+            raise HTTPException(422, '播放屏不能同时是遥控')
+        display = (token, display_session) if display_session else None
         return StreamingResponse(room.events(job_id, playing_entry_id, display=display, watch=watch),
             media_type='text/event-stream', headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
-    # A display identifies itself by its key; remotes only ever see the ID.
+    # A display proves its key once, in a body, and then uses a session cookie;
+    # remotes only ever see the ID derived from the key.
+    @app.post('/v1/remote/display/register')
+    async def remote_register(payload: RemoteRegister):
+        response = JSONResponse(dict(id=remote_id(payload.key)))
+        response.set_cookie(REMOTE_COOKIE, room.remote.register(payload.key, payload.session, payload.name),
+                            path='/v1/', httponly=True, samesite='strict')
+        return response
+
     @app.post('/v1/remote/display/state')
-    async def remote_state(payload: RemoteState):
-        room.remote.report(payload)
+    async def remote_state(payload: RemoteState, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
+        room.remote.report(token, payload)
         return dict(seq=payload.seq)
 
     @app.post('/v1/remote/display/leave')
-    async def remote_leave(payload: RemoteLeave):
-        room.remote.leave(remote_id(payload.key), payload.session)
+    async def remote_leave(payload: RemoteLeave, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
+        room.remote.leave(token, payload.session)
         return dict(left=True)
 
     @app.post('/v1/remote/displays/{display_id}/commands', status_code=202)

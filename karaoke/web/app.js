@@ -180,6 +180,8 @@ function renderRemote() {
   $('lead-toggle').disabled = !target;
   if (!target) for (const id of ['play-toggle','transport-restart','seek','lead-down','lead-up','pitch-down','pitch-up'])
     $(id).disabled = true;
+  // The display resets the key for each song, so there is nothing to change without one.
+  if (!remote.entry) $('pitch-down').disabled = $('pitch-up').disabled = true;
 }
 
 function updateRemoteCover(song) {
@@ -1100,7 +1102,7 @@ async function activate() {
 }
 
 async function togglePlay() {
-  if (remote) { await command(state.playing && !playback.allSkipped ? 'pause' : 'play'); return; }
+  if (remote) { await command(remote.toggleAction()); return; }
   const wasUnlocked = tabs.owns() && player.unlocked;
   // Pause is an intent change, not a request to reactivate the audio device.
   if (state.playing && wasUnlocked) { await command('pause'); return; }
@@ -1373,7 +1375,8 @@ const events = new RoomEvents(acceptState, online => {
   connected = online; renderConnection();
   if (online) retryFinished();
 }, undefined, undefined, remote ? {query:() => ({watch:'1'}), events:{remote:value => remote.receive(value)}} :
-  {query:displayRole, connected:() => display.resync(), events:{remote_command:value => display.receive(value)}});
+  {query:displayRole, events:{remote_command:value => display.receive(value),
+    remote_ready:() => display.resync(), remote_register:() => display.register()}});
 const displayKey = 'karaokeRemoteDisplay';
 function displaySettings() {
   let saved;
@@ -1405,14 +1408,14 @@ function displayRole() {
   if (!settings.enabled || !tabs.owns()) { display.stop(); return {}; }
   display.key = settings.key;
   display.start(tabs.record.session);
-  return {display_key:settings.key, display_session:display.session, display_name:displayName()};
+  return display.role();
 }
-function connectEvents() {
+function connectEvents(force = false) {
   // Protect an activated performance across pauses, but not an idle viewer's
   // automatic queue preselection (which has never loaded any media).
   const song = current();
   const active = tabs.owns() && player.unlocked && song?.status === 'completed';
-  events.connect(active ? song.job_id : '', playingEntryId());
+  events.connect(active ? song.job_id : '', playingEntryId(), force);
 }
 function savePlayback() {
   lastPlaybackSave = Date.now();
@@ -1466,13 +1469,16 @@ function resumePage() {
 document.addEventListener('visibilitychange', () => { if (!document.hidden) resumePage(); });
 window.addEventListener('pageshow', event => { if (event.persisted) resumePage(); });
 const display = remote ? null : new RemoteDisplay('', (path, body) => request(path, body, 10000), {
-  state:() => ({phase:displayPhase(), entry_id:current()?.id || null, job_id:current()?.job_id || null, position:state.position,
+  state:() => ({playing:state.playing, phase:displayPhase(), entry_id:current()?.id || null, job_id:current()?.job_id || null, position:state.position,
     started_at:playback.state.started_at,
     lead:state.levels.lead_vocals, lead_restore:playback.leadRestore, pitch:state.pitch_semitones || 0,
     intro_start:player.ready && player.matches(current()) ? player.introSkipTarget(0) : null, all_skipped:playback.allSkipped}),
   entry:() => current()?.id || null,
   locked:soundLocked,
   pitchUnavailable:() => Boolean(player.pitchError),
+  name:displayName,
+  // The same URL, but the stream must reopen to carry the new cookie.
+  reconnect:() => connectEvents(true),
   run:async (action, extra) => {
     // A running context needs no gesture, e.g. to retry after a failed load.
     if (action !== 'remove' && !player.unlocked && !soundLocked()) await player.unlock();

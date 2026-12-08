@@ -56,10 +56,7 @@ export class RoomEvents {
       this.attempts = 0;
       if (alive()) this.receive(snapshot);
     };
-    source.addEventListener('room', event => {
-      receive(event, false);
-      if (this.source === source && !this.retrying) this.remote.connected?.();
-    });
+    source.addEventListener('room', event => receive(event, false));
     for (const [name, handle] of Object.entries(this.remote.events || {}))
       source.addEventListener(name, event => { if (alive()) handle(JSON.parse(event.data)); });
     source.addEventListener('room_patch', event => receive(event, true));

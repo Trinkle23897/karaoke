@@ -43,7 +43,9 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 | `POST /v1/room/entries` | 传入 `{ "url": "..." }` 点新歌，或 `{ "job_id": "..." }` 复用已准备歌曲 |
 | `POST /v1/room/commands` | 网页共享操作：`finish`、`remove`、`reorder`、`retry`、`reprepare`；另保留旧客户端播放命令 |
 | `GET /v1/room/events` | 推送 `room` 完整快照、`room_patch` 增量更新；空闲时发送 `ping`；遥控事件见下文 |
-| `POST /v1/remote/displays/{id}/state` | 播放屏上报自己的播放状态与指令结果 |
+| `POST /v1/remote/display/register` | 播放屏证明密钥，取得本会话的 Cookie |
+| `POST /v1/remote/display/state` | 播放屏上报自己的播放状态与指令结果 |
+| `POST /v1/remote/display/leave` | 播放屏关闭遥控，立即下线 |
 | `POST /v1/remote/displays/{id}/commands` | 向一台已允许遥控的播放屏发送一条指令，返回 202 |
 | `GET /v1/storage` | 缓存使用量、上限、受保护与可回收容量、准备空间是否足够 |
 | `POST /v1/storage` | `{ "limit_gib": 10 }` 修改并持久化上限；`null` 取消应用配额，仍保护实际磁盘余量，返回新的房间快照 |
@@ -78,11 +80,11 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 ### 遥控
 
-播放屏在本浏览器保存一个随机密钥 `key`，连接 SSE 时带 `display_key`、`display_session` 和可选的 `display_name`，收到 `remote_command`。服务端以密钥的 SHA-256 前 32 位十六进制作为播放屏编号，遥控只能看到编号，因此不能冒名上报或接管编号。遥控带 `watch=1`，收到 `remote`，内容是在线播放屏的编号、名称、会话、状态和最近的指令结果。两种角色不能同时使用。
+播放屏在本浏览器保存一个随机密钥 `key`，只放在 `POST /v1/remote/display/register` 的请求体里（`{key, session, name}`），不进入 URL 或访问日志。服务端以密钥的 SHA-256 前 32 位十六进制作为播放屏编号，返回 `{id}`，并设置 HttpOnly、`SameSite=Strict`、路径 `/v1/` 的 Cookie `karaoke_display`，其中是本次会话的随机令牌。播放屏连接 SSE 时带 `display_session` 和这个 Cookie，房间快照之后先收到一次 `remote_ready`，之后才上报状态，并收到 `remote_command`；令牌未知或与会话不符（首次打开、服务重启、换标签页）时照常推送房间，改发一次 `remote_register`，播放屏重新注册后重连。遥控只能看到编号，因此不能冒名上报或接管编号。遥控带 `watch=1`，收到 `remote`，内容是在线播放屏的编号、名称、会话、状态和最近的指令结果。两种角色不能同时使用。
 
-播放屏用 `POST /v1/remote/display/state` 上报 `{key, session, seq, …}`，`seq` 必须递增；只在状态变化时上报，不推进房间修订号，也不发给普通连接。`started_at` 使用服务端时钟，遥控据此推算进度；`all_skipped` 表示待唱歌曲都已跳过。每次打开遥控开关都换一个会话；关闭时用 `POST /v1/remote/display/leave`（`{key, session}`）立即下线，未执行的指令一并作废。普通断线有 3 秒宽限，期间重连不算下线。
+播放屏带 Cookie 用 `POST /v1/remote/display/state` 上报 `{session, seq, …}`，`seq` 必须递增；Cookie 无效返回 404，会话不符或 `seq` 过期返回 409。只在状态变化时上报，不推进房间修订号，也不发给普通连接。`started_at` 使用服务端时钟，遥控据此推算进度；`playing` 是播放屏的播放意图，没有声音权限时也照实上报；`all_skipped` 表示待唱歌曲都已跳过。每次打开遥控开关都换一个会话；关闭时带 Cookie 用 `POST /v1/remote/display/leave`（`{session}`）立即下线，未执行的指令一并作废。普通断线有 3 秒宽限，期间重连不算下线；注册后 3 秒内没有连上 SSE 也会作废。
 
-遥控用 `POST /v1/remote/displays/{id}/commands` 发送 `{command_id, session, action, entry_id}`，`action` 是 `play`、`pause`、`restart`、`next`（可带 `waiting: true`，表示点击时歌曲仍在准备，只跳过、不记为唱过）、`remove`、`seek`（`position`）、`skip_intro`、`lead`（`level`）或 `pitch`（`pitch_semitones`），均传绝对值。`skip_intro` 由播放屏按自己的实时进度重新计算跳转点，已过前奏则返回 `passed`。除 `play`、`pause` 和 `lead` 外必须带 `entry_id`；不带时只对没有当前歌曲的播放屏生效。`session` 必须是播放屏当前会话，否则返回 409；未开放或已离线返回 404；未执行的指令超过 16 条返回 429。指令 5 秒后失效，连接重建时只重发未确认且未过期的指令。播放屏返回 `applied`、`stale`、`expired`、`locked`、`unavailable`、`passed` 或 `failed`。这些内容只在内存里，服务重启后由播放屏重新上报。设计说明见[遥控设计](docs/design/remote-control.md)。
+遥控用 `POST /v1/remote/displays/{id}/commands` 发送 `{command_id, session, action, entry_id}`，`action` 是 `play`、`pause`、`restart`、`next`（可带 `waiting: true`，表示点击时歌曲仍在准备，只跳过、不记为唱过）、`remove`、`seek`（`position`）、`skip_intro`、`lead`（`level`）或 `pitch`（`pitch_semitones`），均传绝对值。`skip_intro` 由播放屏按自己的实时进度重新计算跳转点，已过前奏则返回 `passed`。除 `play`、`pause` 和 `lead` 外必须带 `entry_id`；所有指令都只对同一首歌生效，不带时只对没有当前歌曲的播放屏生效。`session` 必须是播放屏当前会话，否则返回 409；未开放或已离线返回 404；未执行的指令超过 16 条返回 429。指令 5 秒后失效，连接重建时只重发未确认且未过期的指令。播放屏返回 `applied`、`stale`、`expired`、`locked`、`unavailable`、`passed` 或 `failed`。这些内容只在内存里，服务重启后由播放屏重新上报。设计说明见[遥控设计](docs/design/remote-control.md)。
 
 ### 分段播放
 

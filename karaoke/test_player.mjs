@@ -1,6 +1,6 @@
 import test, {beforeEach} from 'node:test';
 import assert from 'node:assert/strict';
-import {Player, bindAimedButton, bindSeek, bindSongButton} from './web/player.js';
+import {Player, bindAimedButton, bindSeek, bindSongButton, pitchSteps} from './web/player.js';
 import {RemoteControl, RemoteDisplay} from './web/remote.js';
 import {isStaleRoomSnapshot, applyRoomPatch, LocalPlayback, PlaybackTabs, RoomEvents, queueToTop, queueTopCandidates, preparationRetry, request} from './web/room-state.js';
 
@@ -2232,6 +2232,59 @@ test('a remote sends its commands one at a time, in the order they were pressed'
   void control.command('next'); await settle();
   assert.deepEqual(sent,['c1','c2','c3','c5','c6','c8']);
   t.mock.timers.tick(3000);
+});
+
+test('remote pitch taps step from what is shown and keep their place before a later press', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {control,receive,tv,sent}=remoteControl();
+  const step=pitchSteps({shown:() => control.state.pitch_semitones,
+    send:(pitch_semitones,target) => control.command('pitch',{pitch_semitones,target})});
+  const up={}, down={};
+  bindAimedButton(up,(event,target) => step(1,target),() => control.target());
+  bindAimedButton(down,(event,target) => step(-1,target),() => control.target());
+  const tap=button => { button.onpointerdown(); button.onclick({detail:1}); };
+  const sends=() => sent.splice(0).map(body => body.pitch_semitones ?? body.action);
+  receive(tv());
+  // The display answers none of these in time, and still every tap counts.
+  tap(up); tap(down); await settle();
+  assert.deepEqual(sends(),[1,0]);
+  t.mock.timers.tick(3000); await settle();
+  assert.deepEqual(sends(),[]);
+  tap(up); tap(up); void control.command('pause'); await settle();
+  assert.deepEqual(sends(),[1,2,'pause']);
+  t.mock.timers.tick(3000); await settle(); // Unanswered, so the real pitch is shown again,
+  tap(down); await settle(); assert.deepEqual(sends(),[-1]); // and is what the next tap steps from.
+  t.mock.timers.tick(3000); await settle();
+  for (let i=0; i<8; i++) tap(up);
+  await settle(); await settle(); assert.deepEqual(sends(),[1,2,3,4,5,6,6,6]);
+  t.mock.timers.tick(3000); await settle();
+  // A song change during the press leaves the next song alone.
+  up.onpointerdown(); receive(tv({entry_id:'L',job_id:'jb'})); up.onclick({detail:1}); await settle();
+  assert.deepEqual(sends(),[]);
+});
+
+test('local pitch taps wait for sound and then each step from the one before', async () => {
+  const ready=[], sent=[]; let pitch=0;
+  const step=pitchSteps({shown:() => pitch, prepare:() => new Promise(resolve => ready.push(resolve)),
+    send:value => { sent.push(value); pitch=value; }});
+  step(1); step(1); await settle();
+  assert.deepEqual(sent,[]); assert.equal(ready.length,1);
+  ready.shift()(true); await settle(); assert.deepEqual(sent,[1]);
+  ready.shift()(true); await settle(); assert.deepEqual(sent,[1,2]);
+  step(1); step(-1); await settle();
+  ready.shift()(false); await settle(); // No sound, no step; the next tap still gets its turn.
+  ready.shift()(true); await settle(); assert.deepEqual(sent,[1,2,1]);
+});
+
+test('a remote command waiting its turn is dropped when its song or tab is gone by then', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const [displays,status] of [[tv => [tv({entry_id:'L',job_id:'jb'})],'stale'],[tv => [tv({},{session:'s2'})],'stale'],[() => [],'offline']]) {
+    const {control,receive,tv,sent}=remoteControl();
+    let arrive; control.send=(path,body) => { sent.push(body.action); return new Promise(resolve => { arrive=resolve; }); };
+    receive(tv()); void control.command('pause'); const waiting=control.command('pitch',{pitch_semitones:1});
+    await settle(); receive(...displays(tv)); arrive();
+    assert.equal(await waiting,status); assert.deepEqual(sent,['pause']);
+  }
 });
 
 test('a remote lead switch turned off and on brings back the level just set, before the display reports it', async () => {

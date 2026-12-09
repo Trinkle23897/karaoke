@@ -1,4 +1,4 @@
-import { Player, bindAimedButton, bindSeek, bindSongButton } from './player.js';
+import { Player, bindAimedButton, bindSeek, bindSongButton, pitchSteps } from './player.js';
 import { mountPreview } from './preview.js';
 import { RemoteControl, RemoteDisplay, REMOTE_ERRORS } from './remote.js';
 import { isStaleRoomSnapshot, LocalPlayback, PlaybackTabs, RoomEvents, queueToTop, queueTopCandidates, preparationRetry, request } from './room-state.js';
@@ -28,7 +28,6 @@ let toastTimer, librarySignature = '', queueSignature = '', historySignature = '
 let queueTab = 'upcoming';
 let libraryPage = 1, pendingScroll = null;
 let queuePage = 1, historyPage = 1, indexedHistory, recentHistory = [];
-let pitchRequest = Promise.resolve();
 let searchTimer, searchQuery = '', searchSongs = [], previewSong = null, skipping = false, composing = false;
 let videoSource = 'songs', searchOrder = 'relevance', searchSnapshot = null, catalogueSelection = null;
 const addingVideos = new Set();
@@ -1254,17 +1253,15 @@ $('history-list').onclick = async event => {
 // A remote press keeps the display, tab and song it began on.
 const aim = () => remote?.target();
 bindAimedButton($('play-toggle'), (event, target) => togglePlay(target), aim);
-for (const [id, step] of [['pitch-down', -1], ['pitch-up', 1]]) {
-  // A press waits for the one before it, but still means this display and song.
-  bindAimedButton($(id), (event, target) => {
-    pitchRequest = pitchRequest.then(async () => {
-      if (!(await activate())) return;
-      if (player.pitchError) { toast(player.pitchError.message); return; }
-      const pitch = Math.max(-6, Math.min(6, (state.pitch_semitones || 0) + step));
-      await command('pitch', {pitch_semitones:pitch, target});
-    });
-  }, aim);
-}
+const stepPitch = pitchSteps({shown:() => state.pitch_semitones || 0,
+  send:(pitch_semitones, target) => command('pitch', {pitch_semitones, target}),
+  prepare:remote ? null : async () => {
+    if (!(await activate())) return false;
+    if (player.pitchError) toast(player.pitchError.message);
+    return !player.pitchError;
+  }});
+for (const [id, step] of [['pitch-down', -1], ['pitch-up', 1]])
+  bindAimedButton($(id), (event, target) => stepPitch(step, target), aim);
 $('screen-start').onclick = async () => {
   if (!(await activate())) return;
   if (!state.playing || playback.allSkipped) await command('play');

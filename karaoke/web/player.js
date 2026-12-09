@@ -15,6 +15,18 @@ export function bindAimedButton(button, act, aim, press = () => {}) {
   };
 }
 
+// Each tap steps from the pitch shown at its turn. Local sound may take time
+// to prepare, so there each tap waits for the one before it. A remote has
+// nothing to prepare: its taps go out as pressed, not after earlier answers.
+export function pitchSteps({shown, send, prepare = null}) {
+  let turn = Promise.resolve();
+  const act = (step, target) => send(Math.max(-6, Math.min(6, shown() + step)), target);
+  return (step, target) => {
+    if (!prepare) return act(step, target);
+    return turn = turn.then(async () => { if (await prepare()) await act(step, target); });
+  };
+}
+
 // A song button acts only on the song it was pressed on, once per tap.
 export function bindSongButton(button, current, act, aim = () => undefined) {
   let pressed, lastTap = -Infinity;

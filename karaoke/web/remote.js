@@ -171,6 +171,10 @@ export class RemoteControl {
     const display = this.display;
     return display ? {id:display.id, session:display.session, entry_id:this.entry?.id || null} : null;
   }
+  reaches(target) {
+    const now = this.target();
+    return Boolean(target && now) && ['id', 'session', 'entry_id'].every(key => target[key] === now[key]);
+  }
   receive({displays}) {
     this.displays = displays;
     // Only the first display is picked automatically. Once chosen, a missing
@@ -234,7 +238,7 @@ export class RemoteControl {
     const display = this.display, aim = this.target();
     if (!display) return 'offline';
     const {target = {...aim, entry_id:extra.entry_id || aim.entry_id}} = extra;
-    if (target?.id !== aim.id || target?.session !== aim.session || target?.entry_id !== aim.entry_id) return 'stale';
+    if (!this.reaches(target)) return 'stale';
     if (action === 'toggle_lead') {
       action = 'lead';
       extra = {level:this.state.levels.lead_vocals > 0 ? 0 : this.leadRestore};
@@ -258,10 +262,14 @@ export class RemoteControl {
     // they leave one at a time, in the order pressed: a slow first request
     // must not land after a second one. A command already answered by its
     // turn (its wait ran out, or another display was chosen meanwhile, even
-    // if chosen back) stays home. The wait ends on time even if a request is
-    // slow; the display's own state still arrives later and is shown.
-    const sent = this.posting.then(() => this.pending.has(id) &&
-      this.send(`/v1/remote/displays/${encodeURIComponent(display.id)}/commands`, body));
+    // if chosen back) stays home, and so does one whose tab or song is gone.
+    // The wait ends on time even if a request is slow; the display's own
+    // state still arrives later and is shown.
+    const sent = this.posting.then(() => {
+      if (!this.pending.has(id)) return;
+      if (!this.reaches(target)) { this.settle(id, this.display ? 'stale' : 'offline'); return; }
+      return this.send(`/v1/remote/displays/${encodeURIComponent(display.id)}/commands`, body);
+    });
     this.posting = sent.catch(() => {});
     sent.catch(error => this.settle(id, error.message));
     const status = await answer;

@@ -159,7 +159,7 @@ export const REMOTE_ERRORS = {offline:'没有连上播放屏', locked:'请先在
 export class RemoteControl {
   constructor({send, changed, chosen = null, choose = () => {}, clockOffset = () => 0, newId = () => `${Date.now()}-${Math.random()}`, wait = 3000}) {
     Object.assign(this, {send, changed, chosen, choose, clockOffset, newId, wait, displays:[], pending:new Map(), pendingFinishes:[],
-      posting:Promise.resolve()});
+      posting:Promise.resolve(), leadRestore:1});
     this.entry = null; this.state = this.view(null);
   }
   get display() { return this.displays.find(display => display.id === this.chosen) || null; }
@@ -201,11 +201,14 @@ export class RemoteControl {
   }
   reconcile(room) {
     const state = this.display?.state, aim = this.target();
-    this.state = this.view(state);
+    this.state = this.view(state); this.leadRestore = state?.lead_restore || 1;
     // Show a requested value only while it still applies to the same target.
+    // The lead switch remembers a level the same way, so it reads one state.
     for (const {patch, target} of this.pending.values())
-      if (target.id === aim?.id && target.session === aim.session && target.entry_id === (state?.entry_id ?? null))
+      if (target.id === aim?.id && target.session === aim.session && target.entry_id === (state?.entry_id ?? null)) {
         Object.assign(this.state, patch);
+        if (patch.levels?.lead_vocals > 0) this.leadRestore = patch.levels.lead_vocals;
+      }
     const queued = state?.entry_id && room.entries.find(entry => entry.id === state.entry_id);
     const known = queued || (state?.job_id && room.library?.find(song => song.job_id === state.job_id));
     this.entry = !state?.entry_id ? null : known ? {...known, id:state.entry_id} :
@@ -234,7 +237,7 @@ export class RemoteControl {
     if (target?.id !== aim.id || target?.session !== aim.session || target?.entry_id !== aim.entry_id) return 'stale';
     if (action === 'toggle_lead') {
       action = 'lead';
-      extra = {level:this.state.levels.lead_vocals > 0 ? 0 : display.state.lead_restore || 1};
+      extra = {level:this.state.levels.lead_vocals > 0 ? 0 : this.leadRestore};
     }
     const id = this.newId(), started = this.state.started_at === null ? null : Date.now()/1000;
     const patch = {lead:{levels:{...this.state.levels, lead_vocals:Math.max(0, Math.min(1, extra.level))}},
@@ -253,10 +256,11 @@ export class RemoteControl {
     this.changed();
     // The display runs commands in the order the server receives them, so
     // they leave one at a time, in the order pressed: a slow first request
-    // must not land after a second one. A command whose display is no longer
-    // chosen by its turn stays home. The wait ends on time even if a request
-    // is slow; the display's own state still arrives later and is shown.
-    const sent = this.posting.then(() => this.chosen === display.id &&
+    // must not land after a second one. A command already answered by its
+    // turn (its wait ran out, or another display was chosen meanwhile, even
+    // if chosen back) stays home. The wait ends on time even if a request is
+    // slow; the display's own state still arrives later and is shown.
+    const sent = this.posting.then(() => this.pending.has(id) &&
       this.send(`/v1/remote/displays/${encodeURIComponent(display.id)}/commands`, body));
     this.posting = sent.catch(() => {});
     sent.catch(error => this.settle(id, error.message));

@@ -2214,11 +2214,36 @@ test('a remote sends its commands one at a time, in the order they were pressed'
   assert.deepEqual(sent,['c1','c2']); // A failed one does not hold the rest back.
   answers.shift().resolve(); await settle();
   assert.deepEqual(sent,['c1','c2','c3']);
-  // A command whose display is no longer chosen by its turn stays home.
+  // A command whose display was switched away by its turn stays home, even
+  // if the same display is chosen back before then.
   receive(tv(),tv({},{id:'other'}));
-  void control.command('pause'); control.select('other'); answers.shift().resolve(); await settle();
+  const away=control.command('pause'); control.select('other'); control.select('tv');
+  assert.equal(await away,'stale'); answers.shift().resolve(); await settle();
   assert.deepEqual(sent,['c1','c2','c3']);
+  // So does one whose wait ran out behind slow requests: the phone already
+  // showed it unconfirmed, and pressing again is what sends it.
+  void control.command('pitch',{pitch_semitones:1}); void control.command('pitch',{pitch_semitones:2}); await settle();
+  t.mock.timers.tick(2000); const late=control.command('next');
+  answers.shift().resolve(); await settle();
+  assert.deepEqual(sent,['c1','c2','c3','c5','c6']);
+  t.mock.timers.tick(3000); assert.equal(await late,'timeout');
+  answers.shift().resolve(); await settle();
+  assert.deepEqual(sent,['c1','c2','c3','c5','c6']); assert.equal(answers.length,0);
+  void control.command('next'); await settle();
+  assert.deepEqual(sent,['c1','c2','c3','c5','c6','c8']);
   t.mock.timers.tick(3000);
+});
+
+test('a remote lead switch turned off and on brings back the level just set, before the display reports it', async () => {
+  const {control,receive,tv,sent}=remoteControl();
+  receive(tv({lead:1,lead_restore:1}));
+  void control.command('lead',{level:.95}); void control.command('toggle_lead'); void control.command('toggle_lead');
+  await settle();
+  assert.deepEqual(sent.map(body => body.level),[.95,0,.95]);
+  // A level set for another song is not remembered for this one.
+  void control.command('lead',{level:.5}); receive(tv({entry_id:'L',job_id:'jb',lead:0,lead_restore:.8}));
+  void control.command('toggle_lead'); await settle();
+  assert.equal(sent.at(-1).level,.8);
 });
 
 test('a remote skip of a song still preparing stays a skip when it becomes ready before the display acts', async () => {

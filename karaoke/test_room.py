@@ -1608,6 +1608,13 @@ def test_remote_display_goes_offline_after_a_grace_and_a_handover_rejects_the_ol
         assert stale.value.status_code == 409
         new_token, new = opt_in(room, 'next-tab')
         await new.ready()
+        # The replaced tab's stream is told once, so a tab that still plays can
+        # take the display back without waiting for a report to fail.
+        assert (await old.next())[0] == 'remote_register'
+        room.updates.publish()
+        assert (await old.next())[0] == 'room_patch'
+        with pytest.raises(TimeoutError):
+            await old.next(.02)
         # The old tab's cookie no longer names a display, and its commands go nowhere.
         for call, status in ((lambda: hub.report(old_token, remote_state(6)), 404), (lambda: hub.command(TV, remote_command()), 409)):
             with pytest.raises(HTTPException) as replaced:

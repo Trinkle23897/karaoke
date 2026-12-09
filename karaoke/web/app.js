@@ -1,7 +1,7 @@
 import { Player, bindAimedButton, bindSeek, bindSongButton } from './player.js';
 import { mountPreview } from './preview.js';
 import { RemoteControl, RemoteDisplay, REMOTE_ERRORS } from './remote.js';
-import { isStaleRoomSnapshot, LocalPlayback, PlaybackTabs, RoomEvents, queueToTop, queueTopCandidates, preparationRetry } from './room-state.js';
+import { isStaleRoomSnapshot, LocalPlayback, PlaybackTabs, RoomEvents, queueToTop, queueTopCandidates, preparationRetry, request } from './room-state.js';
 import { createVideoSearch, createViewHistory, previewURL, searchLibrary, artistLibrarySongs, librarySongs, libraryArtists, songArtists, paginateSongs, filterSongs, playCount, orderResults, queueKey, queuePosition, queuePositions, historySuggestions, lyricLabel } from './search.js';
 
 const $ = id => document.getElementById(id);
@@ -86,19 +86,6 @@ function toast(message, entry) {
   $('toast').hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => $('toast').hidden = true, entry ? 6500 : 3800);
-}
-
-async function request(path, body, timeout = 0) {
-  const controller = new AbortController();
-  const timer = timeout ? setTimeout(() => controller.abort(), timeout) : null;
-  try {
-    const response = await fetch(path, {signal:controller.signal, ...(body ?
-      {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {})});
-    const data = await response.json();
-    if (!response.ok) throw Object.assign(new Error(typeof data.detail === 'string' ? data.detail : '请求没有成功，请检查输入后重试'),
-      {status:response.status});
-    return data;
-  } finally { clearTimeout(timer); }
 }
 
 async function command(action, extra = {}, claim = !['ready','buffering'].includes(action)) {
@@ -1379,7 +1366,9 @@ const events = new RoomEvents(acceptState, online => {
   if (online) retryFinished();
 }, undefined, undefined, remote ? {query:() => ({watch:'1'}), events:{remote:value => remote.receive(value)}} :
   {query:displayRole, events:{remote_command:value => display.receive(value),
-    remote_ready:() => display.resync(), remote_register:() => display.register()}});
+    // Asked to register: only if this tab still owns playback. Another tab of
+    // this browser may have taken the display over, and must keep it.
+    remote_ready:() => display.resync(), remote_register:() => { displayRole(); display.register(); }}});
 const displayKey = 'karaokeRemoteDisplay';
 function displaySettings() {
   let saved;

@@ -311,6 +311,9 @@ class RemoteHub:
         if self.displays.get(display.ident) is display:
             del self.displays[display.ident]
             self.changed()
+        # A stream still open for it, e.g. a tab whose registration a late one
+        # from another tab replaced, learns that it must register again.
+        self.wake(display.streams)
 
     def offline(self, display):
         # Changing songs reopens the event stream, which is not going offline.
@@ -515,18 +518,24 @@ class Room:
 
         previous, watched, sent = None, None, set()
         queue = asyncio.Queue(maxsize=1)
-        # display is (cookie token, session). The page learns once whether the
-        # server knows it: ready to report, or asked to prove its key first.
+        # display is (cookie token, session). The page learns whether the
+        # server knows it: ready to report, or asked to prove its key first,
+        # and asked again if another registration replaces it later.
         registered = self.remote.connect(*display, queue) if display else None
         announce = bool(display)
         if watch:
             self.remote.watchers.add(queue)
 
         def snapshot():
-            nonlocal previous, watched, announce
+            nonlocal previous, watched, announce, registered
             frame = self.feed.frame(previous, leased)
             previous = self.feed.generation
             yield from frame
+            if registered and self.remote.displays.get(registered.ident) is not registered:
+                # Replaced or withdrawn while connected: ask once, as for an
+                # unknown session. The page registers only if it still plays.
+                registered.streams.discard(queue)
+                registered, announce = None, True
             if announce:
                 announce = False
                 yield f'event: remote_{"ready" if registered else "register"}\ndata: {{}}\n\n'.encode()

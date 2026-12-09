@@ -71,10 +71,15 @@ export class RemoteDisplay {
   // Stop registering until remote control is turned off and on again.
   giveUp(reason) { this.stuck = reason; this.host.stuck?.(reason); }
   // The server forgot or never had this state: a new connection starts over.
+  // A stream that knows the session proves nothing about the reports, so only
+  // a report that gets through confirms the registration.
   resync() {
-    this.connected = true; this.last = null; this.retrying(0); this.unconfirmed = 0;
-    if (this.stuck) { this.stuck = false; this.host.stuck?.(null); } // Connected after all.
+    this.connected = true; this.last = null; this.retrying(0);
     this.report();
+  }
+  confirmed() {
+    this.unconfirmed = 0;
+    if (this.stuck) { this.stuck = false; this.host.stuck?.(null); } // Connected after all.
   }
   retrying(failures) {
     clearTimeout(this.timer);
@@ -92,11 +97,12 @@ export class RemoteDisplay {
     if (state.started_at != null) state.started_at += this.clockOffset();
     this.sending = true;
     this.send('/v1/remote/display/state', {...state, session, seq:this.seq++, results})
-      .then(() => { this.failures = 0; }, error => {
+      .then(() => { this.failures = 0; if (this.session === session) this.confirmed(); }, error => {
         if (this.session !== session) return;
         this.results.unshift(...results); this.last = null;
         // The server forgot this display while its stream stayed open, e.g.
-        // another tab took the key over: prove it again rather than wait.
+        // another tab took the key over: prove it again, with the same
+        // growing waits as a missing cookie, since this may be one too.
         if (error?.status === 404) { this.connected = false; this.register(); return; }
         // Playback calls report() on every tick, so a failure must hold them
         // off. Reopening the event stream resyncs without waiting.
@@ -152,7 +158,8 @@ export const REMOTE_ERRORS = {offline:'没有连上播放屏', locked:'请先在
 // controls render it. It has no saved state and nothing to finish.
 export class RemoteControl {
   constructor({send, changed, chosen = null, choose = () => {}, clockOffset = () => 0, newId = () => `${Date.now()}-${Math.random()}`, wait = 3000}) {
-    Object.assign(this, {send, changed, chosen, choose, clockOffset, newId, wait, displays:[], pending:new Map(), pendingFinishes:[]});
+    Object.assign(this, {send, changed, chosen, choose, clockOffset, newId, wait, displays:[], pending:new Map(), pendingFinishes:[],
+      posting:Promise.resolve()});
     this.entry = null; this.state = this.view(null);
   }
   get display() { return this.displays.find(display => display.id === this.chosen) || null; }
@@ -244,10 +251,15 @@ export class RemoteControl {
       this.pending.set(id, {patch, target, resolve, timer:setTimeout(() => this.settle(id, 'timeout'), this.wait)});
     });
     this.changed();
-    // The wait ends on time even if the request itself is slow; the display's
-    // own state still arrives later and is shown as it is.
-    this.send(`/v1/remote/displays/${encodeURIComponent(display.id)}/commands`, body)
-      .catch(error => this.settle(id, error.message));
+    // The display runs commands in the order the server receives them, so
+    // they leave one at a time, in the order pressed: a slow first request
+    // must not land after a second one. A command whose display is no longer
+    // chosen by its turn stays home. The wait ends on time even if a request
+    // is slow; the display's own state still arrives later and is shown.
+    const sent = this.posting.then(() => this.chosen === display.id &&
+      this.send(`/v1/remote/displays/${encodeURIComponent(display.id)}/commands`, body));
+    this.posting = sent.catch(() => {});
+    sent.catch(error => this.settle(id, error.message));
     const status = await answer;
     this.changed();
     return status;

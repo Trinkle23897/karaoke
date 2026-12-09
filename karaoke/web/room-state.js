@@ -22,6 +22,22 @@ export function applyRoomPatch(current, patch) {
   return next;
 }
 
+// Posts JSON when given a body. A failure is an Error with the HTTP status.
+export async function request(path, body, timeout = 0) {
+  const controller = new AbortController();
+  const timer = timeout ? setTimeout(() => controller.abort(), timeout) : null;
+  try {
+    const response = await fetch(path, {signal:controller.signal, ...(body ?
+      {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {})});
+    // A failure keeps its status even when its body is not JSON (a proxy's
+    // plain "Forbidden"): callers decide whether to retry by the status.
+    const data = await response.json().catch(error => { if (response.ok) throw error; return null; });
+    if (!response.ok) throw Object.assign(new Error(typeof data?.detail === 'string' ? data.detail : '请求没有成功，请检查输入后重试'),
+      {status:response.status});
+    return data;
+  } finally { clearTimeout(timer); }
+}
+
 // A quiet room still sends a heartbeat. Reopen a dead stream without polling
 // room state; the new subscription starts with the current complete snapshot.
 export class RoomEvents {

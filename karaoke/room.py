@@ -67,6 +67,7 @@ class RemoteCommand(BaseModel):
     model_config = ConfigDict(extra='forbid')
     command_id: str = Field(pattern=REMOTE_ID)
     session: str = Field(pattern=REMOTE_ID)
+    selection: int = Field(ge=0, strict=True)
     action: Literal['play', 'pause', 'restart', 'next', 'remove', 'seek', 'skip_intro', 'lead', 'pitch']
     entry_id: str | None = Field(default=None, max_length=80)
     position: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -97,6 +98,7 @@ class RemoteState(BaseModel):
     model_config = ConfigDict(extra='forbid')
     session: str = Field(pattern=REMOTE_ID)
     seq: int = Field(ge=0)
+    selection: int = Field(ge=0, strict=True)
     # The display's intent, apart from whether its browser can make sound now.
     playing: bool = False
     phase: Literal['locked', 'idle', 'waiting', 'loading', 'playing', 'paused', 'error']

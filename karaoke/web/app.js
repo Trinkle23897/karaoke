@@ -39,7 +39,8 @@ const navigation = createViewHistory(history, () => ({query:$('song-input').valu
   filter, view, queueTab, libraryPage, queuePage, historyPage, historyQuery:$('history-query').value,
   videoSource, searchOrder, catalogueSelection, search:videoSearch.snapshot(), scroll:pendingScroll ?? scrollY}), restoreView);
 const current = () => playback.entry;
-const playingHere = () => remote ? state.playing : tabs.owns() && player.unlocked && playback.state.playing;
+const aim = () => remote?.target();
+const playingHere = () => remote ? remote.toggleAction() === 'pause' : tabs.owns() && player.unlocked && playback.state.playing;
 const playingEntryId = () => !remote && playingHere() && current()?.status === 'completed' ? current().id : '';
 const playingEntries = () => [...new Set([...(roomState.playing_entry_ids || []), playingEntryId()].filter(Boolean))];
 const queueOrder = id => queueToTop(state.entries, id, playingEntries());
@@ -87,12 +88,12 @@ function toast(message, entry) {
   toastTimer = setTimeout(() => $('toast').hidden = true, entry ? 6500 : 3800);
 }
 
-async function command(action, extra = {}, claim = !['ready','buffering'].includes(action)) {
+async function command(action, {target, ...extra} = {}, claim = !['ready','buffering'].includes(action)) {
   try {
     if (['play','pause','seek','skip_intro','restart','next','lead','toggle_lead','pitch','ready','buffering'].includes(action) ||
-        (action === 'remove' && extra.entry_id === state.current_id)) {
-      if (remote) return await remoteCommand(action, extra);
+        (action === 'remove' && (extra.entry_id === state.current_id || extra.entry_id === target?.entry_id))) {
       if (!claim && !tabs.owns()) return null;
+      if (remote) return await remoteCommand(action, {...extra, target});
       if (extra.revision !== undefined && extra.revision !== state.revision) return null;
       const claimed = claim && claimPlayback();
       const session = tabs.record.session;
@@ -148,7 +149,7 @@ async function remoteCommand(action, extra) {
 function remoteStatus() {
   if (remote.allSkipped && ['idle','waiting','paused'].includes(remote.phase)) return '待唱歌曲都已跳过';
   return {offline:remote.chosen ? '播放屏已断开' : '没有可遥控的播放屏', choose:'请选择播放屏', locked:'请先在播放屏上点一次播放',
-    error:'播放屏加载失败，点播放重试', loading:'播放屏正在加载', waiting:current() ? '播放屏正在等待歌曲' : '准备好后自动接唱', idle:'请先点歌', paused:'已暂停', playing:'正在播放屏上播放'}[remote.phase];
+    error:'播放屏加载失败，点播放重试', loading:'播放屏正在加载', waiting:current() ? '播放屏正在等待歌曲' : '准备好后自动接唱', idle:'请先点歌', paused:'已暂停', playing:'正在播放屏上播放', pending:'等待播放屏确认'}[remote.phase];
 }
 
 function renderRemote() {
@@ -175,7 +176,7 @@ function updateRemoteCover(song) {
   $('skip-intro').toggleAttribute('hidden', introSkipTarget() === null);
   $('screen-start').toggleAttribute('hidden', true);
   $('screen-cover').toggleAttribute('hidden', false);
-  const status = song && song.status !== 'completed' ? statusText(song) : remoteStatus();
+  const status = remote.phase !== 'pending' && song && song.status !== 'completed' ? statusText(song) : remoteStatus();
   if ($('screen-status').textContent !== status) $('screen-status').textContent = status;
   const retry = preparationRetry(song);
   $('screen-retry').toggleAttribute('hidden', !retry || retry.action !== 'retry' || !state.entries.some(e => e.id === song.id));
@@ -194,8 +195,8 @@ function setupRemote() {
   $('remote-toggle').hidden = Boolean(remote);
   $('fullscreen').hidden = Boolean(remote);
   if (remote) {
-    $('remote-target').onchange = event => { remote.select(event.target.value); renderState(); };
-    setInterval(() => { if (state.playing && !document.hidden) updateTime(remote.position()); }, 250);
+    $('remote-target').onchange = event => remote.select(event.target.value);
+    setInterval(() => { if (state.started_at !== null && !document.hidden) updateTime(remote.position()); }, 250);
     return;
   }
   renderRemoteToggle();
@@ -883,7 +884,7 @@ function updateTransport() {
   $('transport-restart').disabled = $('seek').disabled = song?.status !== 'completed';
   $('seek').max = song?.duration || 1;
   $('duration').textContent = time(song?.duration);
-  $('playing-dot').hidden = !state.playing || song?.status !== 'completed';
+  $('playing-dot').hidden = !state.playing || song?.status !== 'completed' || (remote && state.started_at === null);
   const pitch = state.pitch_semitones || 0;
   $('pitch-value').textContent = pitch ? `${pitch > 0 ? '+' : '−'}${Math.abs(pitch)}` : '原调';
   $('pitch-value').setAttribute('aria-label', `当前${pitch ? `${pitch > 0 ? '升' : '降'} ${Math.abs(pitch)} 个半音` : '原调'}`);
@@ -1205,7 +1206,7 @@ $('library-view').addEventListener('click', async event => {
   if (button.hasAttribute('data-preview-song')) previewVideo({...song, provider:'local'});
   else changeSearchMode('youtube', `${song.artist} ${song.title}`.trim());
 });
-$('queue-list').onclick = async event => {
+bindAimedButton($('queue-list'), async (event, target) => {
   const button = event.target.closest('[data-action]');
   if (!button || button.disabled) return;
   const id = button.closest('[data-entry]').dataset.entry;
@@ -1216,9 +1217,9 @@ $('queue-list').onclick = async event => {
     const order = queueOrder(id);
     if (order && await command('reorder', {order, revision:roomState.revision})) showQueuedSong(id);
   } else {
-    await command(action, {entry_id:id});
+    await command(action, {entry_id:id, target});
   }
-};
+}, aim);
 for (const button of document.querySelectorAll('[data-queue-tab]')) {
   button.onclick = () => { queueTab = button.dataset.queueTab; renderQueue(); navigation.save(); };
   button.onkeydown = event => {
@@ -1251,7 +1252,6 @@ $('history-list').onclick = async event => {
   finally { button.disabled = false; }
 };
 // A remote press keeps the display, tab and song it began on.
-const aim = () => remote?.target();
 bindAimedButton($('play-toggle'), (event, target) => togglePlay(target), aim);
 const stepPitch = pitchSteps({shown:() => state.pitch_semitones || 0,
   send:(pitch_semitones, target) => command('pitch', {pitch_semitones, target}),
@@ -1459,10 +1459,9 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) resu
 window.addEventListener('pageshow', event => { if (event.persisted) resumePage(); });
 const display = remote ? null : new RemoteDisplay('', (path, body) => request(path, body, 10000), {
   state:() => ({playing:state.playing, phase:displayPhase(), entry_id:current()?.id || null, job_id:current()?.job_id || null, position:state.position,
-    started_at:playback.state.started_at,
+    started_at:playback.state.started_at, selection:playback.selection,
     lead:state.levels.lead_vocals, lead_restore:playback.leadRestore, pitch:state.pitch_semitones || 0,
     intro_start:player.ready && player.matches(current()) ? player.introSkipTarget(0) : null, all_skipped:playback.allSkipped}),
-  entry:() => current()?.id || null,
   locked:soundLocked,
   pitchUnavailable:() => Boolean(player.pitchError),
   name:displayName,

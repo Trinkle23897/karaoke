@@ -336,7 +336,10 @@ test('releasing a progress drag after the song ends cannot seek the next entry f
   slider.onpointerdown(); slider.value = '36'; slider.oninput(); slider.onpointercancel();
   assert.equal(slider.value,'12');
   slider.onpointerdown(); tab='second'; slider.value = '20'; slider.oninput(); slider.onchange();
-  assert.deepEqual(aims,['first','first']); // The drag keeps the tab it was grabbed on.
+  assert.deepEqual(aims,['first']); // Changing the target cancels the drag and its preview.
+  assert.equal(slider.value,'12');
+  slider.value = '20'; slider.oninput(); slider.onchange();
+  assert.deepEqual(aims,['first','second']);
 });
 
 let frame;
@@ -2050,12 +2053,12 @@ function remoteDisplay({post = async () => {}} = {}) {
     if (path.endsWith('/leave')) { left.push(body); return {left:true}; }
     sent.push({path,...body}); return post(body);
   }, {
-    state:() => ({phase:'playing',entry_id:live.entry,position:live.position,started_at:live.started_at}), entry:() => live.entry, locked:() => live.locked,
+    state:() => ({phase:'playing',entry_id:live.entry,selection:1,position:live.position,started_at:live.started_at}), locked:() => live.locked,
     pitchUnavailable:() => live.noPitch,
     run:async action => { ran.push(action); if (action==='next') live.entry='b'; return true; },
   }, () => live.server - Date.now()/1000, () => `o${++opened}`);
   display.start('tab'); display.resync(); // The event stream registered this session.
-  const receive=(command_id,action,extra={}) => display.receive({command_id,session:display.session,action,entry_id:'a',expires_at:105,...extra});
+  const receive=(command_id,action,extra={}) => display.receive({command_id,session:display.session,action,entry_id:'a',selection:1,expires_at:105,...extra});
   const results=() => Object.fromEntries(sent.flatMap(body=>body.results).map(item=>[item.command_id,item.status]));
   return {display,ran,sent,left,live,receive,results};
 }
@@ -2140,7 +2143,7 @@ test('a display reports only changes, one request at a time, and recovers a drop
 function remoteControl(options={}) {
   const sent=[], room={entries:[{id:'a',job_id:'ja',title:'A',status:'completed',duration:100}],library:[{id:'L',job_id:'jb',title:'B',status:'completed',duration:50}]};
   const tv=(state={},extra={}) => ({id:'tv',name:'Mac',session:'s1',results:[],...extra,
-    state:{playing:true,phase:'playing',entry_id:'a',job_id:'ja',position:10,started_at:null,lead:0,lead_restore:.6,pitch:0,intro_start:null,...state}});
+    state:{playing:true,phase:'playing',entry_id:'a',selection:1,job_id:'ja',position:10,started_at:null,lead:0,lead_restore:.6,pitch:0,intro_start:null,...state}});
   let ids=0;
   const control=new RemoteControl({send:async (path,body) => { sent.push({path,...body}); }, changed:() => control.reconcile(room), newId:() => `c${++ids}`, ...options});
   const receive=(...displays) => control.receive({displays});
@@ -2158,7 +2161,8 @@ test('a remote shows the display clock and songs that already left the queue, wi
   receive(tv({phase:'paused',entry_id:'gone',job_id:'jb'}));
   assert.equal(control.reconcile(room).current_id,'gone'); assert.equal(control.entry.title,'B'); assert.equal(control.position(),10);
   // Intent, not sound: a display that lost sound still means to play and can be paused.
-  receive(tv({phase:'locked'})); assert.equal(control.state.playing,true); assert.equal(control.toggleAction(),'pause');
+  receive(tv({phase:'locked',started_at:1045}));
+  assert.equal(control.state.playing,true); assert.equal(control.toggleAction(),'pause'); assert.equal(control.position(),10);
   receive(tv({phase:'paused',playing:false})); assert.equal(control.state.playing,false); assert.equal(control.toggleAction(),'play');
   assert.deepEqual(control.pendingFinishes,[]); assert.deepEqual(control.save(),{});
 });
@@ -2180,13 +2184,13 @@ test('a remote sends absolute values, shows them while waiting, and restores rea
   receive(tv());
   const lead=control.command('toggle_lead');
   assert.equal(control.state.levels.lead_vocals,.6); await settle();
-  assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',action:'lead',entry_id:'a',level:.6});
+  assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',selection:1,action:'lead',entry_id:'a',level:.6});
   receive(tv({lead:.6},{results:[{command_id:'c1',status:'applied'}]}));
   assert.equal(await lead,'applied'); assert.equal(control.state.levels.lead_vocals,.6);
   const seek=control.command('seek',{position:90}); assert.equal(control.position(),90);
   t.mock.timers.tick(3000);
   assert.equal(await seek,'timeout'); assert.equal(control.position(),10);
-  const pitch=control.command('pitch',{pitch_semitones:2}); assert.equal(control.state.pitch_semitones,2);
+  const pitch=control.command('pitch',{pitch_semitones:2}); assert.equal(control.state.pitch_semitones,2); await settled();
   receive(tv({},{results:[{command_id:'c3',status:'unavailable'}]}));
   assert.equal(await pitch,'unavailable'); assert.equal(control.state.pitch_semitones,0);
   // A value requested for one song is not shown once the display moved on.
@@ -2232,6 +2236,119 @@ test('a remote sends its commands one at a time, in the order they were pressed'
   void control.command('next'); await settle();
   assert.deepEqual(sent,['c1','c2','c3','c5','c6','c8']);
   t.mock.timers.tick(3000);
+});
+
+test('two play button taps reverse each other even while the first display report is in flight', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1_000_000});
+  for (const playing of [false,true]) {
+    const {control,receive,tv,sent}=remoteControl(), button={};
+    const start={phase:playing?'playing':'paused',playing,position:37};
+    receive(tv(start));
+    bindAimedButton(button,(_, target) => control.command(control.toggleAction(),{target}),() => control.target());
+    button.onpointerdown(); button.onclick({detail:1});
+    t.mock.timers.tick(200);
+    assert.equal(control.position(),37);
+    assert.equal(control.state.playing,!playing);
+    button.onclick({detail:0}); // the same control from the keyboard
+    await settled();
+    assert.deepEqual(sent.map(c => c.action),playing?['pause','play']:['play','pause']);
+    receive(tv({phase:playing?'paused':'loading',playing:!playing,position:37},{results:[{command_id:'c1',status:'applied'}]}));
+    assert.equal(control.state.playing,playing);
+    receive(tv({...start,position:37.4},{results:[{command_id:'c2',status:'applied'}]}));
+    assert.equal(control.state.playing,playing);
+    assert.equal(control.position(),37.4);
+  }
+});
+
+test('a missing earlier result cannot override a later display report or count as success', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {control,receive,tv}=remoteControl();
+  const paused={phase:'paused',playing:false};
+  receive(tv(paused));
+  const play=control.command(control.toggleAction()), pause=control.command(control.toggleAction());
+  await settled();
+  receive(tv(paused,{results:[{command_id:'c2',status:'applied'}]}));
+  assert.equal(await pause,'applied');
+  assert.equal(control.toggleAction(),'play');
+  t.mock.timers.tick(3000); assert.equal(await play,'timeout');
+});
+
+test('a remote can preview a position but only the display can start its clock', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1_000_000});
+  const {control,receive,tv,sent}=remoteControl();
+  const playing={started_at:1_000,intro_start:18};
+  receive(tv(playing));
+  for (const [action,extra,target] of [['seek',{position:30},30],['restart',{},0],['skip_intro',{},18]]) {
+    const pending=control.command(action,extra); await settled();
+    t.mock.timers.tick(500);
+    assert.equal(control.position(),target);
+    assert.equal(control.introSkipTarget(),null);
+    receive(tv(playing,{results:[{command_id:sent.at(-1).command_id,status:'failed'}]}));
+    assert.equal(await pending,'failed');
+    assert.equal(control.introSkipTarget(),18);
+  }
+  const seek=control.command('seek',{position:90}), pause=control.command('pause'); await settled();
+  assert.equal(control.position(),90);
+  receive(tv(playing,{results:[{command_id:'c4',status:'failed'}]}));
+  assert.equal(await seek,'failed');
+  t.mock.timers.tick(500);
+  assert.equal(control.position(),11.5); // the pause must not keep a rejected seek
+  assert.equal(control.introSkipTarget(),null);
+  receive(tv({phase:'paused',playing:false,position:12},{results:[{command_id:'c5',status:'applied'}]}));
+  assert.equal(await pause,'applied'); assert.equal(control.position(),12);
+});
+
+test('returning to a song never revives old gestures or queued commands, but a sent next can finish', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {control,receive,tv,sent}=remoteControl();
+  let release;
+  control.send=(path,body) => { sent.push(body); return new Promise(done => { release=done; }); };
+  receive(tv());
+  const held=control.target(), next=control.command('next'), queued=control.command('pitch',{pitch_semitones:2});
+  await settled();
+  receive(tv({entry_id:'L',job_id:'jb'}));
+  receive(tv({entry_id:'L',job_id:'jb'},{results:[{command_id:'c1',status:'applied'}]}));
+  assert.equal(await next,'applied');
+  receive(tv()); release(); await settled();
+  assert.equal(control.state.pitch_semitones,0);
+  assert.deepEqual(sent.map(c => c.action),['next']);
+  assert.equal(await queued,'stale');
+  assert.equal(await control.command('pause',{target:held}),'stale');
+});
+
+test('a command already on its way cannot affect a new selection of the same song', async () => {
+  const {control,receive,room,tv,sent}=remoteControl();
+  const {display,ran,results}=remoteDisplay();
+  const local=new LocalPlayback();
+  local.reconcile(room);
+  display.host.state=() => ({entry_id:local.entry?.id,selection:local.selection});
+  const report=() => receive(tv(display.host.state(),{session:display.session}));
+  report();
+  const held=control.target(), answer=control.command('pitch',{pitch_semitones:2}); await settled();
+  let ready;
+  display.host.prepare=() => new Promise(resolve => { ready=resolve; });
+  const running=display.receive({...sent[0],expires_at:105}); await settled();
+  local.reconcile({entries:[]}); local.reconcile(room);
+  report(); // No report of the intervening empty queue reached the phone.
+  assert.equal(control.state.pitch_semitones,0);
+  assert.equal(await control.command('pause',{target:held}),'stale');
+  ready(); await running; await settled();
+  assert.deepEqual(ran,[]);
+  assert.equal(results().c1,'stale');
+  receive(tv(display.host.state(),{session:display.session,results:[{command_id:'c1',status:results().c1}]}));
+  assert.equal(await answer,'stale');
+});
+
+test('only the addressed display session can acknowledge an operation', async () => {
+  const {control,receive,tv}=remoteControl();
+  receive(tv());
+  const result=control.command('pitch',{pitch_semitones:1}); await settled();
+  const results=[{command_id:'c1',status:'applied'}];
+  receive(tv(),tv({},{id:'other',results}));
+  assert.equal(control.state.pitch_semitones,1);
+  receive(tv({},{session:'s2',results}));
+  assert.equal(await result,'stale');
+  assert.equal(control.state.pitch_semitones,0);
 });
 
 test('remote pitch taps step from what is shown and keep their place before a later press', async t => {
@@ -2302,11 +2419,11 @@ test('a remote lead switch turned off and on brings back the level just set, bef
 test('a remote skip of a song still preparing stays a skip when it becomes ready before the display acts', async () => {
   const entries=[{id:'first',job_id:'one',status:'queued'},{id:'second',job_id:'two',status:'completed'}];
   const local=new LocalPlayback(); local.reconcile({entries}); local.command('play',{},entries);
-  const display=new RemoteDisplay('secret-key', async () => {}, {state:() => ({}), entry:() => local.entry?.id, locked:() => false,
+  const display=new RemoteDisplay('secret-key', async () => {}, {state:() => ({entry_id:local.entry?.id,selection:local.selection}), locked:() => false,
     pitchUnavailable:() => false, run:async (action,extra) => { local.command(action,extra,entries); return true; }}, () => 0, () => 'n');
   display.start('s1');
   const {control,receive,tv,sent}=remoteControl();
-  receive(tv({entry_id:'first',job_id:'one',phase:'waiting'},{session:'s1:n'}));
+  receive(tv({entry_id:'first',selection:local.selection,job_id:'one',phase:'waiting'},{session:'s1:n'}));
   void control.command('next',{entry_id:'first',waiting:true}); await settle();
   entries[0].status='completed'; // Preparation finished while the command was in flight.
   await display.receive({...sent[0],expires_at:Infinity}); await settle();
@@ -2493,7 +2610,7 @@ test('a remote pauses a display waiting for the next song, and sees when every s
   // The button shows pause while the display means to play on, so it pauses.
   assert.equal(control.toggleAction(),'pause');
   void control.command(control.toggleAction()); await settle();
-  assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',action:'pause'});
+  assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',selection:1,action:'pause'});
   receive(tv({phase:'paused',playing:false,entry_id:null,job_id:null,all_skipped:true},{results:[{command_id:'c1',status:'applied'}]}));
   assert.equal(control.toggleAction(),'play');
   // A display whose media failed to load still means to play, but its button retries.
@@ -2501,7 +2618,7 @@ test('a remote pauses a display waiting for the next song, and sees when every s
   assert.equal(control.state.playing,false); assert.equal(control.toggleAction(),'play');
   receive(tv({intro_start:18}));
   void control.command('skip_intro',{entry_id:'a'}); await settle();
-  assert.deepEqual(sent[1],{path:'/v1/remote/displays/tv/commands',command_id:'c2',session:'s1',action:'skip_intro',entry_id:'a'});
+  assert.deepEqual(sent[1],{path:'/v1/remote/displays/tv/commands',command_id:'c2',session:'s1',selection:1,action:'skip_intro',entry_id:'a'});
   assert.equal(control.position(),18);
   t.mock.timers.tick(3000);
 });

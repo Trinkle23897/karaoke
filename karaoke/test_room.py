@@ -1475,12 +1475,12 @@ TV = remote_id(KEY)
 
 
 def remote_state(seq=0, session='tab', **changes):
-    return RemoteState.model_validate({**dict(session=session, seq=seq, phase='paused', entry_id='song', job_id='job',
+    return RemoteState.model_validate({**dict(session=session, seq=seq, selection=1, phase='paused', entry_id='song', job_id='job',
         position=12., lead=0., lead_restore=1., pitch=0), **changes})
 
 
 def remote_command(ident='one', session='tab', **changes):
-    return RemoteCommand.model_validate({**dict(command_id=ident, session=session, action='pause', entry_id='song'), **changes})
+    return RemoteCommand.model_validate({**dict(command_id=ident, session=session, selection=1, action='pause', entry_id='song'), **changes})
 
 
 def opt_in(room, session='tab', name='Mac', key=KEY):
@@ -1510,9 +1510,11 @@ def test_remote_commands_reach_only_their_display_and_never_touch_the_room(tmp_p
             assert kind == 'remote'
             assert [(d['id'], d['name'], d['session'], d['state']['position'], d['state']['playing'])
                     for d in data['displays']] == [(TV, 'Mac', 'tab', 12., True)]
-            hub.command(TV, remote_command())
+            selection = data['displays'][0]['state']['selection']
+            hub.command(TV, remote_command(selection=selection))
             kind, command = await display.next()
             assert (kind, command['command_id'], command['action']) == ('remote_command', 'one', 'pause')
+            assert command['selection'] == selection
             assert 0 < command['expires_at'] - time.time() <= hub.EXPIRES
             hub.report(token, remote_state(1, position=13., results=[dict(command_id='one', status='applied')]))
             assert (await watcher.next())[1]['displays'][0]['results'] == [dict(command_id='one', status='applied')]
@@ -1662,7 +1664,7 @@ def test_remote_endpoints_validate_roles_and_commands(tmp_path):
         for body in (dict(key='short', session='tab'), dict(key='a b c d e f g h i', session='tab'), dict(key=KEY, session='a b'),
                      dict(key=KEY, session='tab', name=''), dict(key=KEY, session='tab', extra=1)):
             assert client.post('/v1/remote/display/register', json=body).status_code == 422, body
-        valid = dict(command_id='one', session='tab', action='pause', entry_id='song')
+        valid = remote_command().model_dump(exclude_none=True)
         assert client.post(f'/v1/remote/displays/{TV}/commands', json=valid).status_code == 404
         for change in (dict(action='toggle_lead'), dict(action='next', entry_id=None), dict(action='skip_intro', entry_id=None), dict(action='seek'), dict(action='seek', position=-1),
                        dict(action='lead', level=1.1), dict(action='pitch', pitch_semitones=7), dict(command_id='a b'), dict(extra=1)):
@@ -1712,7 +1714,7 @@ def test_a_remote_can_neither_report_as_a_display_nor_take_over_its_id(tmp_path)
         # The real display keeps its sequence and its commands.
         client.cookies.clear()
         assert report(1, {'cookie': f'{REMOTE_COOKIE}={token}'}) == 200
-        command = dict(command_id='one', session='tab', action='pause', entry_id='song')
+        command = remote_command().model_dump(exclude_none=True)
         assert client.post(f'/v1/remote/displays/{TV}/commands', json=command).status_code == 202
 
 

@@ -48,7 +48,7 @@ export function bindSongButton(button, current, act, aim = () => undefined) {
 // The slider can outlive a song. Commit only to the entry the user grabbed.
 export function bindSeek(input, currentId, refresh, commit, aim = () => undefined) {
   let gesture;
-  const dragging = () => Boolean(gesture && gesture.id === currentId());
+  const dragging = () => Boolean(gesture && gesture.id === currentId() && gesture.aim === aim());
   const cancel = () => { gesture = null; refresh(); };
   const grab = () => ({id:currentId(), aim:aim()});
   input.onpointerdown = () => { gesture = grab(); };

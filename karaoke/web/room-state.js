@@ -188,6 +188,7 @@ export class PlaybackTabs {
 export class LocalPlayback {
   constructor(saved = {}) {
     this.entry = saved?.entry?.id && saved.entry.job_id ? saved.entry : null;
+    this.selection = 0;
     this.state = {playing:saved?.playing === true, position:bounded(saved?.position, 0, Infinity, 0), started_at:null,
       levels:{instrumental:1, backing_vocals:1, lead_vocals:bounded(saved?.levels?.lead_vocals, 0, 1, 0)},
       pitch_semitones:Math.round(bounded(saved?.pitch_semitones, -6, 6, 0))};
@@ -229,6 +230,7 @@ export class LocalPlayback {
   }
 
   select(entry, playing) {
+    if (this.entry?.id !== entry?.id) this.selection++;
     this.entry = entry;
     // Playing is this browser's intent. An empty queue waits without a clock;
     // finishing the last song must not discard the request to keep singing.

@@ -82,9 +82,15 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 播放屏在本浏览器保存一个随机密钥 `key`，只放在 `POST /v1/remote/display/register` 的请求体里（`{key, session, name}`），不进入 URL 或访问日志。服务端以密钥的 SHA-256 前 32 位十六进制作为播放屏编号，返回 `{id}`，并设置 HttpOnly、`SameSite=Strict`、路径 `/v1/` 的 Cookie `karaoke_display`，其中是本次会话的随机令牌。播放屏连接 SSE 时带 `display_session` 和这个 Cookie，房间快照之后先收到一次 `remote_ready`，之后才上报状态，并收到 `remote_command`；令牌未知或与会话不符（首次打开、服务重启、换标签页）时照常推送房间，改发一次 `remote_register`，播放屏重新注册后重连。遥控只能看到编号，因此不能冒名上报或接管编号。遥控带 `watch=1`，收到 `remote`，内容是在线播放屏的编号、名称、会话、状态和最近的指令结果。两种角色不能同时使用。
 
-播放屏带 Cookie 用 `POST /v1/remote/display/state` 上报 `{session, seq, …}`，`seq` 必须递增；Cookie 无效返回 404（播放屏随即重新注册），会话不符或 `seq` 过期返回 409。只在状态变化时上报，不推进房间修订号，也不发给普通连接。`started_at` 使用服务端时钟，遥控据此推算进度；`playing` 是播放屏的播放意图，没有声音权限时也照实上报；`all_skipped` 表示待唱歌曲都已跳过。每次打开遥控开关都换一个会话；关闭时带 Cookie 用 `POST /v1/remote/display/leave`（`{session}`）立即下线，未执行的指令一并作废。普通断线有 3 秒宽限，期间重连不算下线；注册后 3 秒内没有连上 SSE 也会作废。播放屏的注册与下线请求逐个发送；第一次上报成功才算注册确认，注册成功后事件流仍要求注册或上报仍返回 404（浏览器未保存 Cookie）时，播放屏按退避重试，几次后停止并提示。新注册替换同一编号下另一个会话时，被替换会话仍开着的事件流会再收到一次 `remote_register`，仍拥有播放权的标签页据此重新注册。
+播放屏带 Cookie 用 `POST /v1/remote/display/state` 上报 `{session, seq, selection, …}`。`seq` 每次上报都递增。Cookie 无效返回 404，播放屏会重新注册。会话不符或 `seq` 过期返回 409。上报不推进房间修订号，也不发给普通连接。`playing` 是播放意图，无声音权限时也照实上报。播放屏进入 `playing` 阶段后，遥控根据服务端时钟下的 `started_at` 推算进度。`all_skipped` 表示待唱歌曲都已跳过。
 
-遥控用 `POST /v1/remote/displays/{id}/commands` 发送 `{command_id, session, action, entry_id}`，`action` 是 `play`、`pause`、`restart`、`next`（可带 `waiting: true`，表示点击时歌曲仍在准备，只跳过、不记为唱过）、`remove`、`seek`（`position`）、`skip_intro`、`lead`（`level`）或 `pitch`（`pitch_semitones`），均传绝对值。`skip_intro` 由播放屏按自己的实时进度重新计算跳转点，已过前奏则返回 `passed`。除 `play`、`pause` 和 `lead` 外必须带 `entry_id`；所有指令都只对同一首歌生效，不带时只对没有当前歌曲的播放屏生效。`session` 必须是播放屏当前会话，否则返回 409；未开放或已离线返回 404；未执行的指令超过 16 条返回 429。指令 5 秒后失效，连接重建时只重发未确认且未过期的指令。同一遥控页的指令逐个发送，前一个请求返回后才发下一个，播放屏按服务端收到的顺序执行。播放屏返回 `applied`、`stale`、`expired`、`locked`、`unavailable`、`passed` 或 `failed`。这些内容只在内存里，服务重启后由播放屏重新上报。设计说明见[遥控设计](docs/design/remote-control.md)。
+每次打开遥控开关都会创建新会话。关闭时带 Cookie 用 `POST /v1/remote/display/leave`（`{session}`）立即下线，未执行的指令作废。新注册或普通断线后有 3 秒连接 SSE 的宽限期。播放屏逐个发送注册与下线请求，首次上报成功才算注册确认。注册后若事件流仍要求注册或上报返回 404，播放屏会延长重试间隔，几次后停止并提示。新注册替换同一编号的另一个会话时，旧会话尚未关闭的事件流会收到 `remote_register`，由仍持有播放权的标签页重新注册。
+
+播放屏在每次状态上报中带上选曲编号 `selection`，同一会话中每次改选待唱项都递增，包括选曲变空。遥控用 `POST /v1/remote/displays/{id}/commands` 发送 `{command_id, session, selection, action, entry_id}`。指令须带回上报的 `selection`。播放屏执行前核对编号和待唱项，即使重新选回同一项，之前的指令也会返回 `stale`。
+
+`action` 支持 `play`、`pause`、`restart`、`next`、`remove`、`seek`（`position`）、`skip_intro`、`lead`（`level`）和 `pitch`（`pitch_semitones`）。位置、音量和音调均为绝对值。点击时歌曲仍在准备，`next` 带 `waiting: true`，只跳过，不记为已唱。播放屏按实时进度判断 `skip_intro`，已过前奏就返回 `passed`。没有当前歌曲时，仅允许 `play`、`pause` 和 `lead` 省略 `entry_id`。
+
+同一遥控页逐条发送请求。服务端接受指令后返回 202，会话不匹配返回 409，未开放或已离线返回 404，已有 16 条待处理指令时返回 429。指令自服务端接收起 5 秒内有效。播放屏按接收顺序执行，上报结果 `applied`、`stale`、`expired`、`locked`、`unavailable`、`passed` 或 `failed`。手机等待回执 3 秒后撤去预览，已发指令仍可能执行。服务端只在内存中保留这些信息，重连时再次投递尚未确认且未过期的指令。服务重启后由播放屏重新上报。见[遥控设计](docs/design/remote-control.md)。
 
 ### 分段播放
 

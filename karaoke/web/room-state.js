@@ -177,7 +177,7 @@ export class PlaybackTabs {
   }
   write(playback, {claim = false, release = false, expectedSession} = {}) {
     const previous = this.record.change, current = this.read();
-    if (expectedSession !== undefined && (current.owner || current.session !== expectedSession)) return false;
+    if (expectedSession !== undefined && (current.owner || ![null, current.session].includes(expectedSession))) return false;
     if (!claim && (current.owner !== this.id || current.change !== previous)) return false;
     const change = `${this.id}:${++this.sequence}`;
     this.record = {revision:current.revision+1, change, session:claim ? change : current.session,
@@ -198,10 +198,13 @@ export class PlaybackTabs {
   resume() {
     const expectedSession = this.suspendedSession;
     this.suspendedSession = undefined;
-    // null matches a fresh browser. Otherwise only resume this tab's
-    // released session. write() checks again immediately before claiming.
-    return expectedSession !== undefined &&
-      this.write(this.read().playback, {claim:true, expectedSession});
+    if (expectedSession === undefined) return false;
+    // Without a session of its own (null), a new tab may hold playback nobody
+    // else does, e.g. to stay a remote's display, but must not start singing.
+    // Otherwise only resume this tab's released session. write() checks again
+    // immediately before claiming.
+    const {playback} = this.read();
+    return this.write(expectedSession === null ? {...playback, playing:false} : playback, {claim:true, expectedSession});
   }
 }
 

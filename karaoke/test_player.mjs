@@ -225,6 +225,26 @@ test('back navigation can recreate a tab but cannot reclaim another tab’s rele
   assert.deepEqual(restoredB.read().playback,{playing:true,position:15});
 });
 
+test('a new tab holds playback nobody else does, without singing by itself', () => {
+  const storage=()=>{ const items=new Map(); return {getItem:k=>items.get(k),setItem:(k,v)=>items.set(k,v)}; };
+  const shared=storage(), left=storage();
+  const closed=new PlaybackTabs(shared,'closed',left);
+  closed.resume();
+  const other=new PlaybackTabs(shared,'other',storage());
+  assert.equal(other.resume(),false);
+  closed.suspend({playing:true,position:9});
+  const opened=new PlaybackTabs(shared,'opened',storage());
+  assert.equal(opened.resume(),true);
+  assert.deepEqual(opened.read().playback,{playing:false,position:9});
+  // It only looked while another tab was singing: leave that to a press.
+  opened.suspend({playing:true,position:12});
+  assert.equal(other.resume(),false);
+  // A tab that did sing still yields once another one has taken over.
+  const back=new PlaybackTabs(shared,'back',left);
+  assert.equal(back.resume(),false);
+  assert.equal(back.read().owner,null);
+});
+
 test('interleaved tab claims and delayed writes cannot hide an ownership change behind a revision', () => {
   const values = new Map();
   let interleave;

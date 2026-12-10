@@ -82,7 +82,7 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 播放屏在本浏览器保存一个随机密钥 `key`，只放在 `POST /v1/remote/display/register` 的请求体里（`{key, session, name}`），不进入 URL 或访问日志。服务端以密钥的 SHA-256 前 32 位十六进制作为播放屏编号，返回 `{id}`，并设置 HttpOnly、`SameSite=Strict`、路径 `/v1/` 的 Cookie `karaoke_display`，其中是本次会话的随机令牌。播放屏连接 SSE 时带 `display_session` 和这个 Cookie，房间快照之后先收到一次 `remote_ready`，之后才上报状态，并收到 `remote_command`；令牌未知或与会话不符（首次打开、服务重启、换标签页）时照常推送房间，改发一次 `remote_register`，播放屏重新注册后重连。遥控只能看到编号，因此不能冒名上报或接管编号。遥控带 `watch=1`，收到 `remote`，内容是在线播放屏的编号、名称、会话、状态和最近的指令结果。两种角色不能同时使用。
 
-播放屏带 Cookie 用 `POST /v1/remote/display/state` 上报 `{session, seq, selection, …}`。`seq` 每次上报都递增。Cookie 无效返回 404，播放屏会重新注册。会话不符或 `seq` 过期返回 409。上报不推进房间修订号，也不发给普通连接。`playing` 是播放意图，无声音权限时也照实上报。播放屏进入 `playing` 阶段后，遥控根据服务端时钟下的 `started_at` 推算进度。`all_skipped` 表示待唱歌曲都已跳过。
+播放屏带 Cookie 用 `POST /v1/remote/display/state` 上报 `{session, seq, selection, …}`。`seq` 每次上报都递增。Cookie 无效返回 404，播放屏会重新注册。会话不符或 `seq` 过期返回 409。上报不推进房间修订号，也不发给普通连接。`playing` 是播放意图，无声音权限时也照实上报。音轨、MV 和变调尚在准备时，`started_at` 为 `null`。音频调度完成后，播放屏把预计输出首个样本的时刻换算成服务端时间。遥控仅在 `phase` 为 `playing` 时，按 `position` 和 `started_at` 推算进度。`all_skipped` 表示待唱歌曲都已跳过。
 
 每次打开遥控开关都会创建新会话。关闭时带 Cookie 用 `POST /v1/remote/display/leave`（`{session}`）立即下线，未执行的指令作废。新注册或普通断线后有 3 秒连接 SSE 的宽限期。播放屏逐个发送注册与下线请求，首次上报成功才算注册确认。注册后若事件流仍要求注册或上报返回 404，播放屏会延长重试间隔，几次后停止并提示。新注册替换同一编号的另一个会话时，旧会话尚未关闭的事件流会收到 `remote_register`，由仍持有播放权的标签页重新注册。
 

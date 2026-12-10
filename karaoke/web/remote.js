@@ -136,7 +136,7 @@ export class RemoteDisplay {
     // a late one must not change the next song. Both empty is waiting to sing.
     if (!sameSelection(command, this.host.state())) return 'stale';
     if (NEEDS_SOUND.has(action) && this.host.locked()) return 'locked';
-    if (action === 'pitch' && this.host.pitchUnavailable()) return 'unavailable';
+    if (action === 'pitch' && command.pitch_semitones !== 0 && this.host.pitchUnavailable()) return 'unavailable';
     return null;
   }
   async execute(command, session) {
@@ -146,9 +146,11 @@ export class RemoteDisplay {
       // the deadline may pass: judge again right before acting.
       const early = this.refuse(command, session);
       if (early) return early;
-      await this.host.prepare?.(action);
-      const late = this.refuse(command, session);
-      if (late) return late;
+      if (NEEDS_SOUND.has(action)) {
+        await this.host.prepare?.();
+        const late = this.refuse(command, session);
+        if (late) return late;
+      }
       const result = await this.host.run(action, {entry_id, position, level, pitch_semitones, waiting});
       return typeof result === 'string' ? result : result ? 'applied' : 'failed';
     } catch { return 'failed'; }
@@ -184,20 +186,26 @@ function preview(view, {body, at}, intro) {
   view.phase = 'pending';
 }
 
-// Presents the chosen display with LocalPlayback's shape, so the existing
-// controls render it. It has no saved state and nothing to finish.
+// Only the view and the controls are shared with the local player.
 export class RemoteControl {
   constructor({send, changed, chosen = null, choose = () => {}, clockOffset = () => 0, newId = () => `${Date.now()}-${Math.random()}`, wait = 3000}) {
-    Object.assign(this, {send, changed, chosen, choose, clockOffset, newId, wait, displays:[], pending:new Map(), pendingFinishes:[],
+    Object.assign(this, {send, changed, chosen, choose, clockOffset, newId, wait, snapshot:null, pending:new Map(),
       posting:Promise.resolve(), aim:null, sequence:0, acknowledged:0});
     this.entry = null; this.state = this.view(null);
   }
+  get displays() { return this.snapshot?.displays || []; }
   get display() { return this.displays.find(display => display.id === this.chosen) || null; }
   get phase() { return this.state.phase; }
   get allSkipped() { return Boolean(this.display?.state.all_skipped); }
   target() { return this.aim; }
-  receive({displays}) {
-    this.displays = displays;
+  receive(snapshot) {
+    if (!snapshot && this.display) {
+      // Discard speculative values before freezing the last reported position.
+      this.aim = null;
+      this.state = this.view(this.display.state);
+    }
+    this.snapshot = snapshot;
+    const displays = this.displays;
     this.select(!this.chosen && displays.length === 1 ? displays[0].id : this.chosen);
   }
   select(id) {
@@ -244,12 +252,18 @@ export class RemoteControl {
     return view;
   }
   reconcile(room) {
-    const state = this.display?.state;
-    this.state = this.view(state);
-    const queued = state?.entry_id && room.entries.find(entry => entry.id === state.entry_id);
-    const known = queued || (state?.job_id && room.library?.find(song => song.job_id === state.job_id));
-    this.entry = !state?.entry_id ? null : known ? {...known, id:state.entry_id} :
-      {id:state.entry_id, job_id:state.job_id, title:'正在播放的歌', artist:'', status:'completed', duration:0};
+    if (!this.snapshot) {
+      // Keep the title and freeze the readout. Removing this song must
+      // still go through the chosen screen, even with no current target.
+      this.state = {...this.state, phase:'reconnecting', playing:false, position:this.position(), started_at:null};
+    } else {
+      const state = this.display?.state;
+      this.state = this.view(state);
+      const queued = state?.entry_id && room.entries.find(entry => entry.id === state.entry_id);
+      const known = queued || (state?.job_id && room.library?.find(song => song.job_id === state.job_id));
+      this.entry = !state?.entry_id ? null : known ? {...known, id:state.entry_id} :
+        {id:state.entry_id, job_id:state.job_id, title:'正在播放的歌', artist:'', status:'completed', duration:0};
+    }
     return {...room, ...this.state, current_id:this.entry?.id || null};
   }
   position() { return positionAt(this.state, Date.now()/1000); }
@@ -259,9 +273,6 @@ export class RemoteControl {
   }
   // What the play button asks for, matching the icon it shows.
   toggleAction() { return this.state.playing ? 'pause' : 'play'; }
-  isFinished() { return false; }
-  observe() {}
-  save() { return {}; }
   // Resolves with the display's own answer. Until then the control shows the
   // requested value, and a missing answer puts the real one back.
   async command(action, extra = {}) {

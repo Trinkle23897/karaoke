@@ -44,6 +44,16 @@ export class RoomEvents {
   // remote.query() names this page's role; its other keys handle extra events.
   constructor(receive, connection, create = url => new EventSource(url), random = Math.random, remote = {}) {
     Object.assign(this, {receive, connection, create, random, remote, attempts:0});
+    this.room = null;
+  }
+  // HTTP replies can update a live room. After pagehide only the new stream
+  // can resume playback: an old reply may still contain a removed song.
+  accept(room, fromStream = false) {
+    const first = !this.room;
+    if (first && !fromStream) return;
+    if (!first && isStaleRoomSnapshot(room, this.room)) return;
+    this.room = room;
+    this.receive(room, first);
   }
   connect(job = '', playingEntry = '', force = false) {
     const query = new URLSearchParams(this.remote.query?.() || {}), role = query.toString();
@@ -70,7 +80,7 @@ export class RoomEvents {
         if (!snapshot) { this.retry(source); return; }
       } catch { this.retry(source); return; }
       this.attempts = 0;
-      if (alive()) this.receive(snapshot);
+      if (alive()) this.accept(snapshot, true);
     };
     source.addEventListener('room', event => receive(event, false));
     for (const [name, handle] of Object.entries(this.remote.events || {}))
@@ -102,6 +112,11 @@ export class RoomEvents {
   close() {
     clearTimeout(this.timer);
     this.source?.close(); this.source = null;
+  }
+  suspend() {
+    this.close();
+    this.connection(false);
+    this.room = null;
   }
 }
 
@@ -135,10 +150,14 @@ const bounded = (value, min, max, fallback) => Number.isFinite(value) ? Math.max
 // One tab owns audio. Saved progress from an older owner cannot overwrite a
 // newer tab's commands; storage is scoped to this browser, never the room.
 export class PlaybackTabs {
-  constructor(storage, id, fallback = {}) {
+  constructor(storage, id, tabStorage) {
     this.storage = storage; this.id = id; this.key = 'karaokeBrowserPlayback';
+    this.tabStorage = tabStorage;
     this.sequence = 0;
-    this.record = {revision:0, change:null, session:null, owner:null, playback:fallback};
+    let saved;
+    try { saved = JSON.parse(tabStorage?.getItem('karaokePlayback') || 'null'); } catch { /* Start fresh. */ }
+    this.suspendedSession = saved?.session ?? null;
+    this.record = {revision:0, change:null, session:this.suspendedSession, owner:null, playback:saved?.playback ?? saved ?? {}};
     this.read();
   }
   read() {
@@ -163,22 +182,26 @@ export class PlaybackTabs {
     const change = `${this.id}:${++this.sequence}`;
     this.record = {revision:current.revision+1, change, session:claim ? change : current.session,
       owner:release ? null : this.id, playback};
-    try { this.storage?.setItem(this.key, JSON.stringify(this.record)); } catch { /* Keep this tab's in-memory state when storage is unavailable. */ }
-    return this.read().change === change;
+    const value = JSON.stringify(this.record);
+    try { this.storage?.setItem(this.key, value); } catch { /* Keep this tab's in-memory state when storage is unavailable. */ }
+    if (this.read().change !== change) return false;
+    // Back navigation can recreate the document. Remember which session this
+    // tab last owned even if another tab takes over and then releases it.
+    try { this.tabStorage?.setItem('karaokePlayback', value); } catch { /* Tab persistence is optional. */ }
+    return true;
   }
   suspend(playback) {
-    this.suspendedSession = null;
     if (!this.owns() || !this.write(playback, {release:true})) return false;
     this.suspendedSession = this.record.session;
     return true;
   }
   resume() {
-    const current = this.read(), session = this.suspendedSession;
-    this.suspendedSession = null;
-    // A restored page can resume only its own released session. Never steal
-    // audio back after another tab has played, even if that tab is now closed.
-    return Boolean(session && current.session === session && !current.owner &&
-      this.write(current.playback, {claim:true, expectedSession:session}));
+    const expectedSession = this.suspendedSession;
+    this.suspendedSession = undefined;
+    // null matches a fresh browser. Otherwise only resume this tab's
+    // released session. write() checks again immediately before claiming.
+    return expectedSession !== undefined &&
+      this.write(this.read().playback, {claim:true, expectedSession});
   }
 }
 
@@ -302,7 +325,8 @@ export class LocalPlayback {
     } else if (action === 'play') {
       if (this.allSkipped) this.skipped.clear();
       state.playing = true;
-    } else if (action === 'pause') {
+    } else if (action === 'pause' || action === 'load_error') {
+      if (action === 'load_error') this.positioned = true; // Retry this selection, even before the first frame.
       Object.assign(state, {position:this.position(), playing:false, started_at:null});
       this.livePosition = null;
     } else if (this.entry) {

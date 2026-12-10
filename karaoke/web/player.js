@@ -15,16 +15,9 @@ export function bindAimedButton(button, act, aim, press = () => {}) {
   };
 }
 
-// Each tap steps from the pitch shown at its turn. Local sound may take time
-// to prepare, so there each tap waits for the one before it. A remote has
-// nothing to prepare: its taps go out as pressed, not after earlier answers.
-export function pitchSteps({shown, send, prepare = null}) {
-  let turn = Promise.resolve();
-  const act = (step, target) => send(Math.max(-6, Math.min(6, shown() + step)), target);
-  return (step, target) => {
-    if (!prepare) return act(step, target);
-    return turn = turn.then(async () => { if (await prepare()) await act(step, target); });
-  };
+// Both screens step from the displayed value without waiting for sound or an acknowledgement.
+export function pitchSteps({shown, send}) {
+  return (step, target) => send(Math.max(-6, Math.min(6, shown() + step)), target);
 }
 
 // A song button acts only on the song it was pressed on, once per tap.
@@ -159,6 +152,10 @@ export class Player {
       ? Math.min(100, Math.max(1, (this.audibleWhen - this.outputTime()) * 1000)) : 100);
   }
 
+  outputStart(song, startedAt) {
+    return this.matches(song) && this.startedAt === startedAt ? this.videoRun?.outputStart ?? null : null;
+  }
+
   outputTime() {
     // Keep visuals on the clock that actually schedules audio. Some WebKit
     // devices report a fresh getOutputTimestamp() with a nearly frozen time,
@@ -169,6 +166,7 @@ export class Player {
 
   position(outputTime) {
     if (this.anchor === null) return null;
+    if (this.pendingStart) return this.pendingStart.position;
     const elapsed = (outputTime ?? this.outputTime()) - this.anchor;
     // Negative time displays the opening count-in. A seek/resume stays at
     // the requested position until the first scheduled sample reaches output.
@@ -265,7 +263,7 @@ export class Player {
     } finally { clearTimeout(timer); }
   }
 
-  async startVideo(pending) {
+  async startVideo(pending, owns) {
     try {
       if (this.unlocked) await this.resumeAudio();
       if (this.pendingStart !== pending) return;
@@ -275,20 +273,25 @@ export class Player {
       if (this.pendingStart !== pending) return;
       if (this.pitchChain?.prepare) await this.pitchChain.prepare(this.stream, pending.position, this.levels);
       if (this.pendingStart !== pending) return;
+      // A background tab may not have received the storage event yet.
+      if (!owns()) return this.clear();
       if (this.context.state !== 'running') throw new Error('声音尚未启动，请点播放重试');
       this.pendingStart = null;
       this.videoRun = pending;
       this.videoPending = true;
-      this.audibleWhen = this.context.currentTime + Math.max(pending.when - this.outputTime(),
-        .02 + (this.pitchChain?.latency || 0));
+      // Preparation must not consume the opening count-in. Report one fixed
+      // wall-clock start including device latency, never a new estimate on every tick.
+      this.audibleWhen = this.context.currentTime + Math.max(pending.delay, .02 + (this.pitchChain?.latency || 0));
       this.anchor = this.audibleWhen - pending.position;
+      pending.outputStart = Date.now()/1000 + (this.audibleWhen - this.outputTime());
       this.lastVideoTime = this.video.currentTime;
       this.lastVideoAdvance = this.context.currentTime;
       this.pump();
+      if (this.videoRun !== pending) return;
       this.pitchChain?.start?.(this.audibleWhen);
       this.tick();
     } catch (error) {
-      if (this.pendingStart !== pending) return;
+      if (this.pendingStart !== pending && this.videoRun !== pending) return;
       this.failPlayback(error, pending.position);
     }
   }
@@ -304,6 +307,8 @@ export class Player {
         if (this.context.state === 'closed') this.failPlayback(new Error('声音设备已关闭，请刷新播放页'), position);
         else this.waitForMedia(position);
       }
+      // A pause during an interruption leaves no media ticks to report that sound is back.
+      this.onSoundChange?.();
     };
     this.master = this.context.createGain();
     this.master.gain.value = this.volume;
@@ -539,7 +544,7 @@ export class Player {
     return this.loading;
   }
 
-  apply(state, clockOffset) {
+  apply(state, clockOffset, owns = () => true) {
     this.setPitch(state.pitch_semitones || 0);
     if (state.levels) this.setLevels(state.levels);
     else this.setMix(state.mix);
@@ -563,9 +568,9 @@ export class Player {
     this.anchor = this.audibleWhen - position;
     this.nextWindow = this.stream.index(position);
     this.scheduledUntil = position;
-    const pending = this.pendingStart = {position, when:this.audibleWhen, abort:new AbortController()};
+    const pending = this.pendingStart = {position, delay, abort:new AbortController()};
     this.tick();
-    return this.startVideo(pending);
+    return this.startVideo(pending, owns);
   }
 
   hasAudio(position) { return this.ready && Boolean(this.stream?.at(position)); }

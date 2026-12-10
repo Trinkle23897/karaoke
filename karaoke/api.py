@@ -956,7 +956,7 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
         state = room.command(payload)
         remaining = {e['id'] for e in state['entries']}
         removed = [e for e in previous['entries'] if e['id'] not in remaining]
-        if payload.action in ('remove', 'finish', 'next', 'select', 'retry', 'reprepare', 'reorder'):
+        if payload.action in ('remove', 'finish', 'record_played', 'next', 'select', 'retry', 'reprepare', 'reorder'):
             logging.getLogger('uvicorn.error').info('Queue command action=%s entry=%s revision=%s removed=%s',
                 payload.action, payload.entry_id, state['revision'], json.dumps(removed))
         retired = before - {e['job_id'] for e in state['entries']}

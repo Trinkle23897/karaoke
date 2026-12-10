@@ -105,53 +105,87 @@ test('queue move availability preserves singing pins without constructing an ord
   assert.deepEqual([...queueTopCandidates([],['missing'])],[]);
 });
 
-test('a restored page resumes its released session without undoing pause or taking audio from another tab', () => {
-  const values=new Map(), storage={getItem:key=>values.get(key),setItem:(key,value)=>values.set(key,value)};
+const tabStorage = () => {
+  const data = new Map();
+  return {getItem:key=>data.get(key), setItem:(key, value)=>data.set(key, value)};
+};
+
+function browserTabs() {
+  const storage = tabStorage();
+  let last;
+  const grant = claim => {
+    const session = claim(last);
+    if (session) last = session;
+    return Boolean(session);
+  };
+  return (id, tab) => new PlaybackTabs(storage,id,tab,grant);
+}
+
+test('a restored page resumes its released session without undoing pause or taking audio from another tab', async () => {
   for (const playing of [true,false]) {
-    values.clear();
-    const first=new PlaybackTabs(storage,'first'), other=new PlaybackTabs(storage,'other');
+    const tab=browserTabs(), first=tab('first'), other=tab('other');
     const waiting={entry:null,playing,position:0};
-    first.write(waiting,{claim:true});
+    await first.acquire();
     assert.equal(first.suspend(waiting),true);
     assert.equal(first.owns(),false);
-    assert.equal(first.resume(),true);
+    assert.equal(await first.acquire(true),true);
     assert.equal(first.owns(),true);
     assert.equal(first.record.playback.playing,playing);
-    assert.equal(first.resume(),false);
+    assert.equal(await first.acquire(true),false);
     first.suspend(waiting);
-    other.write({playing:true,position:5},{claim:true});
-    assert.equal(first.resume(),false); assert.equal(other.owns(),true);
-    // Even a now-closed replacement session must not revive the old one.
-    first.write(waiting,{claim:true}); first.suspend(waiting);
-    other.write({playing:false,position:10},{claim:true}); other.suspend(other.record.playback);
-    assert.equal(first.resume(),false);
-    assert.equal(first.read().playback.position,10);
+    await other.acquire(); other.write({playing:true,position:5});
+    assert.equal(await first.acquire(true),false);
+    assert.equal(other.owns(),true);
+    assert.equal(first.write(waiting),false);
   }
 });
 
-test('automatic resume rechecks ownership when another tab claims between storage reads', () => {
-  const values=new Map();
-  let interleave;
-  const storage={getItem(key) {
-    const value=values.get(key), action=interleave;
-    interleave=null; action?.(); return value;
-  },setItem:(key,value)=>values.set(key,value)};
-  const first=new PlaybackTabs(storage,'first'), other=new PlaybackTabs(storage,'other');
-  first.write({playing:true},{claim:true}); first.suspend(first.record.playback);
-  interleave=()=>other.write({playing:true,position:10},{claim:true});
-  assert.equal(first.resume(),false);
-  assert.equal(other.owns(),true);
-  assert.equal(first.read().playback.position,10);
+test('simultaneous handoff waits for the final position and gives only one tab the grant', async () => {
+  const tab=browserTabs(), first=tab('first'), a=tab('a'), b=tab('b');
+  await first.acquire(); first.write({playing:true,position:10});
+  const original=first.record.session;
+  let release;
+  const ready=new Promise(resolve=>release=resolve);
+  a.waitForRelease=b.waitForRelease=()=>ready;
+  const waiting=[a.acquire(), b.acquire()];
+  await Promise.resolve();
+  assert.equal(first.owns(original),true);
+  assert.equal(a.owns() || b.owns(),false);
+  const final={playing:true,position:12,pending_finishes:[{entry_id:'old',action:'remove'}]};
+  first.suspend(final); release();
+  assert.equal((await Promise.all(waiting)).filter(Boolean).length,1);
+  assert.notEqual(a.owns(),b.owns());
+  assert.deepEqual(a.read().playback,final);
+  assert.equal(first.write({position:80}),false);
+  assert.equal(first.owns(original),false);
 });
 
-test('a restored page waits for the new queue even if an old request or stream completes first', () => {
+test('leaving while a claim is waiting cancels it, and an unanswered request cannot claim by timeout alone', async t => {
+  const tab=browserTabs(), first=tab('first'), next=tab('next');
+  await first.acquire(); first.write({playing:true,position:8});
+  const savedWindow=globalThis.window;
+  globalThis.window={confirm:()=>false};
+  t.after(()=>{globalThis.window=savedWindow;});
+  next.waitForRelease=()=>Promise.resolve();
+  assert.equal(await next.acquire(),false);
+  assert.equal(first.owns(),true);
+  globalThis.window.confirm=()=>true;
+  const claim=next.acquire();
+  next.suspend({});
+  assert.equal(await claim,false);
+  assert.equal(await next.acquire(),true);
+  assert.equal(next.record.playback.position,8);
+  assert.equal(first.owns(),false);
+});
+
+test('a restored page waits for the new queue even if an old request or stream completes first', async () => {
   const tabs=new PlaybackTabs(null,'screen');
   const entry={id:'a',job_id:'ja',status:'completed'};
   const old={entries:[entry],revision:1}, next={entries:[{id:'b',job_id:'jb',status:'completed'}],revision:2};
-  tabs.write({entry,playing:true,position:9},{claim:true});
+  await tabs.acquire(); tabs.write({entry,playing:true,position:9});
   const selections=[];
-  const events=new RoomEvents((room,first) => {
-    if (first && tabs.resume()) selections.push(new LocalPlayback(tabs.read().playback).reconcile(room));
+  const events=new RoomEvents(async (room,first) => {
+    if (first && await tabs.acquire(true)) selections.push(new LocalPlayback(tabs.read().playback).reconcile(room));
   },()=>{},()=>Object.assign(new EventTarget(),{close(){}}));
   const snapshot=(source,room)=>source.dispatchEvent(new MessageEvent('room',{data:JSON.stringify(room)}));
   try {
@@ -162,6 +196,7 @@ test('a restored page waits for the new queue even if an old request or stream c
     events.source.dispatchEvent(new Event('ping'));
     assert.equal(tabs.owns(),false);
     snapshot(events.source,next);
+    await tabs.claiming;
     assert.equal(tabs.owns(),true);
     assert.deepEqual(selections.map(s=>[s.current_id,s.playing,s.position]),[['b',true,0]]);
     events.accept(old);
@@ -179,102 +214,52 @@ test('late HTTP replies cannot undo a newer room command or same-revision progre
   assert.equal(isStaleRoomSnapshot({revision:0,server_time:100},{revision:0}),false);
 });
 
-test('browser tabs share a single audio owner and reject saves from the previous tab', () => {
-  const values = new Map(), storage = {getItem:key=>values.get(key), setItem:(key,value)=>values.set(key,value)};
-  const first = new PlaybackTabs(storage,'first'), second = new PlaybackTabs(storage,'second');
-  const before = {entry:{id:'old',job_id:'old'},position:12,playing:true};
-  assert.equal(first.write(before,{claim:true}),true);
-  assert.equal(first.owns(),true); assert.equal(second.owns(),false);
-  assert.deepEqual(second.read().playback,before);
-  const after = {entry:{id:'new',job_id:'new'},position:0,playing:true};
-  assert.equal(second.write(after,{claim:true}),true);
-  assert.equal(first.write({...before,position:99}),false);
-  assert.equal(first.owns(),false); assert.equal(second.owns(),true);
-  assert.deepEqual(first.read().playback,after);
-  const saved = {getItem:()=>JSON.stringify(before)};
-  const reopened = new PlaybackTabs(storage,'reopened',saved);
-  assert.deepEqual(reopened.read().playback,after);
-  assert.equal(first.write(before,{release:true}),false);
-  assert.equal(second.write(after,{release:true}),true);
-  assert.equal(reopened.read().owner,null);
-  const phoneValues = new Map(), phoneStorage = {getItem:key=>phoneValues.get(key), setItem:(key,value)=>phoneValues.set(key,value)};
-  const anotherBrowser = new PlaybackTabs(phoneStorage,'phone',saved);
-  assert.deepEqual(anotherBrowser.read().playback,before);
-  assert.equal(anotherBrowser.write(before,{claim:true}),true);
-  assert.equal(anotherBrowser.owns(),true);
-  assert.equal(anotherBrowser.write({...before,position:30,levels:{lead_vocals:0.5}}),true);
-  assert.deepEqual(reopened.read().playback,after);
-  reopened.write(after,{claim:true});
-  assert.equal(anotherBrowser.owns(),true);
-  assert.equal(anotherBrowser.read().playback.position,30);
-});
-
-test('back navigation can recreate a tab but cannot reclaim another tab’s released session', () => {
-  const storage=()=>{ const items=new Map(); return {getItem:k=>items.get(k),setItem:(k,v)=>items.set(k,v)}; };
-  const shared=storage(), left=storage(), right=storage();
-  const a=new PlaybackTabs(shared,'a',left), b=new PlaybackTabs(shared,'b',right);
-  assert.equal(a.resume(),true);
-  assert.equal(b.resume(),false);
-  a.suspend({playing:true,position:9});
-  b.write({playing:true,position:12},{claim:true});
+test('tab restoration follows the last grant even when a successor released it, and devices are independent', async () => {
+  const tab=browserTabs(), left=tabStorage(), right=tabStorage();
+  const a=tab('a',left), b=tab('b',right), other=browserTabs()('phone');
+  assert.equal(await a.acquire(true),true);
+  assert.equal(await b.acquire(true),false);
+  assert.equal(await other.acquire(true),true);
+  const performance={playing:true, position:9, levels:{lead_vocals:.5}};
+  a.suspend(performance);
+  assert.equal(await b.acquire(),true);
+  assert.equal(a.write(performance,{release:true}),false);
+  assert.deepEqual(b.read().playback,performance);
   b.suspend({playing:true,position:15});
-  const restoredA=new PlaybackTabs(shared,'back-a',left), restoredB=new PlaybackTabs(shared,'back-b',right);
-  assert.equal(restoredA.resume(),false);
+  const restoredA=tab('back-a',left), restoredB=tab('back-b',right);
+  assert.equal(await restoredA.acquire(true),false);
   assert.equal(restoredA.read().owner,null);
-  assert.equal(restoredB.resume(),true);
+  assert.equal(await restoredB.acquire(true),true);
   assert.deepEqual(restoredB.read().playback,{playing:true,position:15});
+  assert.equal(other.owns(),true);
+  assert.equal(other.record.playback.playing,false);
 });
 
-test('a new tab holds playback nobody else does, without singing by itself', () => {
-  const storage=()=>{ const items=new Map(); return {getItem:k=>items.get(k),setItem:(k,v)=>items.set(k,v)}; };
-  const shared=storage(), left=storage();
-  const closed=new PlaybackTabs(shared,'closed',left);
-  closed.resume();
-  const other=new PlaybackTabs(shared,'other',storage());
-  assert.equal(other.resume(),false);
+test('a new tab holds playback nobody else does, without singing by itself', async () => {
+  const tab=browserTabs(), left=tabStorage();
+  const closed=tab('closed',left);
+  await closed.acquire(true);
+  const other=tab('other');
+  assert.equal(await other.acquire(true),false);
   closed.suspend({playing:true,position:9});
-  const opened=new PlaybackTabs(shared,'opened',storage());
-  assert.equal(opened.resume(),true);
+  const opened=tab('opened');
+  assert.equal(await opened.acquire(true),true);
   assert.deepEqual(opened.read().playback,{playing:false,position:9});
-  // It only looked while another tab was singing: leave that to a press.
   opened.suspend({playing:true,position:12});
-  assert.equal(other.resume(),false);
-  // A tab that did sing still yields once another one has taken over.
-  const back=new PlaybackTabs(shared,'back',left);
-  assert.equal(back.resume(),false);
+  assert.equal(await other.acquire(true),false);
+  const back=tab('back',left);
+  assert.equal(await back.acquire(true),false);
   assert.equal(back.read().owner,null);
 });
 
-test('interleaved tab claims and delayed writes cannot hide an ownership change behind a revision', () => {
-  const values = new Map();
-  let interleave;
-  const storage = {getItem(key) {
-    const value = values.get(key), action = interleave;
-    interleave = null; action?.();
-    return value;
-  }, setItem:(key,value)=>values.set(key,value)};
-  const first = new PlaybackTabs(storage,'first'), second = new PlaybackTabs(storage,'second');
-  first.write({position:5},{claim:true});
-  let firstSession, firstChange;
-  interleave = () => {
-    assert.equal(first.write({position:10},{claim:true}),true);
-    firstSession = first.record.session; firstChange = first.record.change;
-  };
-  assert.equal(second.write({position:20},{claim:true}),true);
-  assert.equal(first.record.revision,second.record.revision);
-  assert.notEqual(firstChange,second.record.change);
-  assert.equal(first.owns(firstSession),false);
-  assert.equal(first.write({position:99}),false);
-  assert.equal(first.read().playback.position,20);
-  const delayed = values.get(first.key);
-  first.write({position:25},{claim:true});
-  const latestSession = first.record.session;
-  values.set(first.key,delayed); // A previously-started lower-revision write lands last.
-  assert.equal(first.owns(latestSession),false);
-  assert.equal(first.read().owner,'second');
-  first.write({position:30},{claim:true});
-  assert.equal(first.owns(firstSession),false); // A callback from its old session is fenced too.
-  assert.equal(first.owns(),true);
+test('a pending grant cannot overwrite a newer session even if its browser has a stale storage view', async () => {
+  const tab=browserTabs(), first=tab('a'), other=tab('b');
+  await first.acquire(); first.suspend({position:10});
+  const old=first.storage.getItem(first.key);
+  await other.acquire(); other.suspend({position:20});
+  first.storage={getItem:()=>old, setItem:()=>assert.fail('stale grant')};
+  assert.equal(await first.acquire(true),false);
+  assert.equal(other.read().playback.position,20);
 });
 
 test('restored or paused deleted songs return to the queue head instead of the library copy', () => {
@@ -589,9 +574,91 @@ test('a removed performance survives seek and buffering until it is paused or th
     assert.equal(tab.reconcile(room).current_id,head.id);
     tab.reconcile(room);
     assert.equal(tab.pendingFinishes.length,1);
+    assert.equal(tab.pendingFinishes[0].action,'record_played');
     assert.equal(tab.pendingFinishes[0].entry_id,original.id);
     assert.ok(tab.pendingFinishes[0].playback_started_at);
   }
+});
+
+test('an older queue and a follower cannot infer an end, even after taking over and adjusting lead', () => {
+  const a={...song, id:'a',status:'completed'}, b={...a,id:'b'};
+  const older={entries:[a],revision:6}, newer={entries:[b],revision:7};
+  const owner=new LocalPlayback({playing:true});
+  owner.reconcile(newer);
+  owner.command('ready',{},newer.entries); output(owner,1);
+  owner.command('pause',{},newer.entries);
+  for (const rooms of [[older,newer],[newer,older]]) {
+    const peer=new LocalPlayback(owner.save());
+    for (const room of rooms) peer.reconcile(room,0,false);
+    assert.equal(peer.entry.id,'b');
+    peer.command('toggle_lead',{},older.entries);
+    peer.reconcile(older); peer.reconcile(newer);
+    assert.equal(peer.entry.id,'b');
+    assert.deepEqual(peer.pendingFinishes,[]);
+  }
+});
+
+test('readiness, count-in and seeking to a nonzero position are not proof of live output', () => {
+  const a={...song,status:'completed'}, b={...a,id:'two'};
+  for (const position of [0,18]) {
+    const p=new LocalPlayback({playing:true});
+    p.reconcile({entries:[a,b]});
+    p.command('seek',{position},[a,b]); p.command('ready',{},[a,b]); output(p,position);
+    p.reconcile({entries:[b],playback_entry:a});
+    assert.equal(p.entry.id,'two');
+    assert.deepEqual(p.pendingFinishes,[]);
+  }
+});
+
+test('restoring an ambiguous old finish asks before deleting, and a missing row can only add history', async () => {
+  const entry = {...song,status:'completed'};
+  for (const queued of [true,false]) {
+    const saved = {pending_finishes:[{action:'finish',entry_id:entry.id,playback_started_at:123}]};
+    const local = new LocalPlayback(saved);
+    const sent = [], send = async body => { sent.push(body.action); };
+    await local.flushFinishes(send,()=>{});
+    assert.deepEqual(sent,[]);
+    local.confirmLegacy(queued ? [entry] : [], target=>{ assert.equal(target.id,entry.id); return false; });
+    await local.flushFinishes(send,()=>{});
+    assert.deepEqual(sent,queued ? [] : ['record_played']);
+  }
+});
+
+test('a delayed manifest failure reaches the latest waiter and can be retried once', async t => {
+  const p = setup(), original = globalThis.fetch;
+  p.pitchFactory=async()=>({input:{},setPitch(){}});
+  let fail, hits = 0;
+  t.mock.method(globalThis, 'fetch', (...args) => {
+    if (String(args[0]).includes('/playback') && ++hits === 1)
+      return new Promise(resolve=>{fail=()=>resolve(new Response('',{status:404}));});
+    return original(...args);
+  });
+  try {
+    await p.unlock();
+    const loads = [p.load(song), p.load(song, 8)];
+    await settled();
+    fail();
+    assert.deepEqual((await Promise.allSettled(loads)).map(load=>load.status),['rejected','rejected']);
+    p.setLevels({lead_vocals:.5}); p.setPitch(1);
+    assert.equal(hits,1);
+    await p.load(song,8);
+    assert.ok(p.hasAudio(8));
+  } finally { p.clear(); }
+});
+
+test('interrupting initial pitch setup preserves the sound gesture, without scheduling by itself', async () => {
+  const p = setup();
+  let resume;
+  p.pitchFactory=()=>new Promise(resolve=>{resume=()=>resolve({input:{},setPitch(){}});});
+  try {
+    const init=p.unlock();
+    await settled();
+    p.context.state='interrupted'; p.context.onstatechange();
+    resume(); await init;
+    assert.equal(p.unlocked,true);
+    p.context.state='running'; p.context.onstatechange();
+    assert.equal(p.sources.length,0);
+  } finally { p.dispose(); }
 });
 
 test('only output past the requested sample counts as singing or advances the saved position', async t => {
@@ -772,6 +839,7 @@ test('manual preparation actions cover failures and backoff without interrupting
   const original={...song,status:'completed'}, local=new LocalPlayback();
   local.select(original,true);
   local.command('ready',{},[original]);
+  output(local, 1);
   const before=local.save();
   const replacement={...song,id:'new-entry',job_id:'new-job',status:'queued',artifacts:{}};
   local.reconcile({entries:[replacement],library:[original]});
@@ -1330,8 +1398,8 @@ test('video startup rejection or timeout freezes the room and exposes a retryabl
     await settled();
     if (failure==='timeout') t.mock.timers.tick(15000);
     await starting;
-    assert.equal(p.sources.length,0); assert.equal(p.anchor,null); assert.equal(p.unlocked,false);
-    assert.deepEqual(waiting,[[3,100]]); assert.equal(errors.length,1);
+    assert.equal(p.sources.length,0); assert.equal(p.anchor,null); assert.equal(p.unlocked,true);
+    assert.deepEqual(waiting,[]); assert.equal(errors.length,1);
     t.mock.timers.reset(); p.clear();
   }
 });
@@ -1350,9 +1418,8 @@ test('readiness priming is shared across state updates and reused when the room 
 });
 
 test('a late audio start cannot play after a tab handoff, even before the storage event arrives', async () => {
-  const values=new Map(), storage={getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v)};
-  const owner=new PlaybackTabs(storage,'owner'), peer=new PlaybackTabs(storage,'peer');
-  owner.write({playing:true},{claim:true});
+  const tab=browserTabs(), owner=tab('owner'), peer=tab('peer');
+  await owner.acquire(); owner.write({playing:true});
   const session=owner.record.session, p=setup();
   try {
     await p.unlock(); await p.load(song);
@@ -1360,7 +1427,7 @@ test('a late audio start cannot play after a tab handoff, even before the storag
     p.prepareVideo=()=>new Promise(resolve=>{release=resolve;});
     const pending=p.apply(state,clockOffset(),()=>owner.owns(session));
     await settled();
-    peer.write({playing:true,position:12},{claim:true});
+    owner.suspend({playing:true,position:12}); await peer.acquire();
     release(); await pending;
     assert.equal(p.sources.length,0);
     assert.equal(p.video.paused,true);
@@ -1383,7 +1450,7 @@ test('the remote clock starts after audio preparation and preserves the full cou
     assert.equal(p.outputStart(song,103),null);
     assert.equal(p.position(),0);
     release(); await playing;
-    assert.equal(p.outputStart(song,103),108.25);
+    assert.equal(p.outputStart(song,103),null);
     assert.equal(p.position(),-3.25);
     t.mock.timers.tick(4250); p.context.currentTime+=4.25;
     assert.equal(p.outputStart(song,103),108.25);

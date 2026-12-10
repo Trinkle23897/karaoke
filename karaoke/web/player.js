@@ -6,12 +6,13 @@ import {StemStream} from './stem-stream.js';
 // song); it is read on press, so a slow release cannot aim somewhere else.
 // A keyboard or assistive click has no press, so it aims where it is now.
 export function bindAimedButton(button, act, aim, press = () => {}) {
-  let held = false, aimed;
-  button.onpointerdown = () => { held = true; aimed = aim(); press(); };
+  let held;
+  button.onpointerdown = () => { held = {target:aim(), value:press()}; };
+  button.onpointercancel = () => { held = null; };
   button.onclick = event => {
-    const at = held && event.detail ? aimed : aim();
-    held = false; aimed = undefined;
-    act(event, at);
+    const {target, value} = held && event.detail ? held : {target:aim(), value:press()};
+    held = null;
+    act(event, target, value);
   };
 }
 
@@ -22,12 +23,10 @@ export function pitchSteps({shown, send}) {
 
 // A song button acts only on the song it was pressed on, once per tap.
 export function bindSongButton(button, current, act, aim = () => undefined) {
-  let pressed, lastTap = -Infinity;
+  let lastTap = -Infinity;
   button.onkeydown = event => { if (event.repeat && event.key === 'Enter') event.preventDefault(); };
-  bindAimedButton(button, (event, at) => {
-    const song = current(), target = event.detail && pressed ? pressed : song;
-    pressed = null;
-    if (button.disabled || !target || target.id !== song?.id) return;
+  bindAimedButton(button, (event, at, target) => {
+    if (button.disabled || !target || target.id !== current()?.id) return;
     if (event.detail) {
       // Touch browsers can report two taps as separate single clicks.
       const repeated = event.detail > 1 || event.timeStamp - lastTap < 350;
@@ -35,7 +34,7 @@ export function bindSongButton(button, current, act, aim = () => undefined) {
       if (repeated) return;
     }
     act(target, at);
-  }, aim, () => { pressed = current(); });
+  }, aim, current);
 }
 
 // The slider can outlive a song. Commit only to the entry the user grabbed.
@@ -135,7 +134,7 @@ export class Player {
           if (this.videoRun === run) this.failPlayback(error, position);
         });
       }
-      if (position >= this.entry.duration - 0.025) {
+      if (position > this.startPosition && position >= this.entry.duration - 0.025) {
         const id = this.entry.id;
         this.onTick(position);
         this.stop();
@@ -153,7 +152,8 @@ export class Player {
   }
 
   outputStart(song, startedAt) {
-    return this.matches(song) && this.startedAt === startedAt ? this.videoRun?.outputStart ?? null : null;
+    return this.videoRun && this.matches(song) && this.startedAt === startedAt && this.position() > this.startPosition
+      ? this.videoRun.outputStart : null;
   }
 
   outputTime() {
@@ -219,18 +219,20 @@ export class Player {
     this.waitForMedia(position);
   }
 
-  waitForMedia(position) {
+  waitForMedia(position, error) {
     const startedAt = this.startedAt;
+    const run = this.videoRun || this.pendingStart;
+    if (run && !run.owns()) return this.clear();
     position = Math.max(0, Math.min(position, this.position() ?? position));
     this.stop();
     this.onTick(position);
-    this.onBuffering?.(position, startedAt);
+    if (error) this.onError?.(error);
+    else this.onBuffering?.(position, startedAt);
   }
 
   failPlayback(error, position) {
-    this.unlocked = false;
-    this.waitForMedia(position);
-    this.onError?.(error);
+    if (this.context.state !== 'running') this.unlocked = false;
+    this.waitForMedia(position, error);
   }
 
   prepareVideo(position, signal = this.abort.signal) {
@@ -263,19 +265,21 @@ export class Player {
     } finally { clearTimeout(timer); }
   }
 
-  async startVideo(pending, owns) {
+  async startVideo(pending) {
+    const active = () => {
+      if (this.pendingStart !== pending) return false;
+      if (pending.owns()) return true;
+      this.clear();
+      return false;
+    };
     try {
       if (this.unlocked) await this.resumeAudio();
-      if (this.pendingStart !== pending) return;
-      // Normal startup primes before the room's ready command. Also protect
-      // direct seek/resume callers before scheduling any audio.
+      if (!active()) return;
       await this.prepareVideo(pending.position, pending.abort.signal);
-      if (this.pendingStart !== pending) return;
+      if (!active()) return;
       if (this.pitchChain?.prepare) await this.pitchChain.prepare(this.stream, pending.position, this.levels);
-      if (this.pendingStart !== pending) return;
-      // A background tab may not have received the storage event yet.
-      if (!owns()) return this.clear();
-      if (this.context.state !== 'running') throw new Error('声音尚未启动，请点播放重试');
+      if (!active()) return;
+      if (this.context.state !== 'running') return this.waitForMedia(pending.position);
       this.pendingStart = null;
       this.videoRun = pending;
       this.videoPending = true;
@@ -348,11 +352,11 @@ export class Player {
     // iOS otherwise treats Web Audio as ambient audio, which the ringer switch mutes.
     try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* Optional API. */ }
     this.ensureContext();
-    this.unlocked = false;
     await this.context.resume();
+    if (this.context.state !== 'running') throw new Error('声音尚未启动，请点播放重试');
+    // An interruption while the processor is loading must not revoke this gesture.
     await this.preparePitch();
-    this.unlocked = this.context.state === 'running';
-    if (!this.unlocked) throw new Error('声音尚未启动，请点播放重试');
+    this.unlocked = !this.disposed;
   }
 
   preparePitch() {
@@ -408,6 +412,7 @@ export class Player {
     this.signature = null;
     this.pendingStart?.abort.abort();
     this.pendingStart = null;
+    this.videoPreparation = null;
     this.videoRun = null;
     if (this.videoFrameRequest != null) this.video.cancelVideoFrameCallback(this.videoFrameRequest);
     this.videoFrameRequest = null;
@@ -504,8 +509,10 @@ export class Player {
     if (!cached) this.clearFrame();
     if (cached && !cached.signal.aborted) {
       const stream = this.stream;
+      // All waiters need the same failure, even if it aborted this stream.
+      await this.loading;
+      if (generation !== this.loadGeneration || stream.signal.aborted) return;
       try {
-        await this.loading;
         // During playback pump() advances the decoded window on the audio clock.
         if (this.anchor !== null && stream.at(position)) return;
         if (!stream.signal.aborted) await Promise.all([stream.prepare(position),
@@ -568,15 +575,16 @@ export class Player {
     this.anchor = this.audibleWhen - position;
     this.nextWindow = this.stream.index(position);
     this.scheduledUntil = position;
-    const pending = this.pendingStart = {position, delay, abort:new AbortController()};
+    const pending = this.pendingStart = {position, delay, owns, abort:new AbortController()};
     this.tick();
-    return this.startVideo(pending, owns);
+    return this.startVideo(pending);
   }
 
   hasAudio(position) { return this.ready && Boolean(this.stream?.at(position)); }
 
   pump() {
     if (this.anchor === null || !this.ready || this.pendingStart) return;
+    if (this.videoRun && !this.videoRun.owns()) return this.clear();
     const stream = this.stream;
     const position = Math.max(this.startPosition, this.outputTime() - this.anchor);
     // Keep the window still reaching the speakers available to playback updates.

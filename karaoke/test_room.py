@@ -560,6 +560,30 @@ def test_late_performance_is_recorded_once_without_removing_a_repeat(tmp_path, a
     assert room.command(finish.model_copy(update={'entry_id':'unknown'}))['history'] == done['history']
 
 
+def test_record_played_can_only_archive_a_retired_entry(tmp_path):
+    app = create_app(tmp_path, version='test')
+    room = app.state.room
+    job = ready_job(room.store)
+    first = room.add(AddSong(job_id=job['id']))['entries'][0]
+    repeat = room.add(AddSong(job_id=job['id']))['entries'][1]
+    body = dict(action='record_played', entry_id=first['id'], playback_started_at=time.time()-3)
+    with TestClient(app) as client:
+        def record(**overrides):
+            response = client.post('/v1/room/commands', json={**body, **overrides})
+            assert response.status_code == 200
+            return response.json()
+
+        unchanged = room.read()
+        record()  # A tab incorrectly thought its song was gone.
+        assert room.read() == unchanged
+        room.command(RoomCommand(action='remove', entry_id=first['id']))
+        done = record()
+        assert done['entries'] == [repeat]
+        assert [(s['id'], s['played_at']) for s in done['history']] == [(first['id'], body['playback_started_at'])]
+        for ident in (first['id'], repeat['id'], 'unknown'):
+            assert record(entry_id=ident)['revision'] == done['revision']
+
+
 @pytest.mark.parametrize('status', ['queued', 'running', 'failed', 'audio_ready'])
 def test_unprepared_queue_entry_survives_finish_and_skip_until_explicit_removal(tmp_path, status):
     app = create_app(tmp_path, version='test')

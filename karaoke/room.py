@@ -38,7 +38,7 @@ class StemLevels(BaseModel):
 
 class RoomCommand(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    action: Literal['play', 'pause', 'seek', 'next', 'select', 'remove', 'finish', 'reorder', 'mix', 'levels', 'pitch', 'ready', 'buffering', 'retry', 'reprepare']
+    action: Literal['play', 'pause', 'seek', 'next', 'select', 'remove', 'finish', 'record_played', 'reorder', 'mix', 'levels', 'pitch', 'ready', 'buffering', 'retry', 'reprepare']
     entry_id: str | None = None
     position: float = Field(default=0, ge=0, allow_inf_nan=False)
     order: list[str] | None = None
@@ -458,6 +458,22 @@ class Room:
             finished_at=time.time()))
         return True
 
+    def record_played(self, entry_id, started_at):
+        """Consume the original removal once. A late report has no authority over the queue."""
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT job_id FROM removed_songs WHERE id=?', (entry_id,)).fetchone()
+            if not row:
+                return
+            state = json.loads(db.execute('SELECT state FROM room WHERE id=1').fetchone()[0])
+            if any(e['id'] == entry_id for e in state['entries']) or any(e['id'] == entry_id for e in state['history']):
+                return
+            self.remember_song(state, dict(id=entry_id, job_id=row[0], played_at=min(time.time(), started_at)))
+            state['revision'] += 1
+            db.execute('DELETE FROM removed_songs WHERE id=?', (entry_id,))
+            db.execute('UPDATE room SET state=? WHERE id=1', (json.dumps(state),))
+        self.updates.publish()
+
     def describe(self, entry, job=None, *, catalog=None):
         if job is None:
             job = self.store.read(entry['job_id'])
@@ -667,14 +683,14 @@ class Room:
         current = next((e for e in state['entries'] if e['id'] == state['current_id']), None)
         entry = next((e for e in state['entries'] if e['id'] == command.entry_id), None)
         action = command.action
-        if entry is None and (action == 'finish' or action == 'remove' and command.entry_id):
-            if command.playback_started_at is not None:
-                with self.store.connect() as db:
-                    row = db.execute('SELECT job_id FROM removed_songs WHERE id=?', (command.entry_id,)).fetchone()
-                if row:
-                    self.save(state, removed=dict(id=command.entry_id, job_id=row[0],
-                                                  played_at=min(time.time(), command.playback_started_at)))
+        if action == 'record_played' or (entry is None and action in ('finish', 'remove') and command.entry_id):
+            if command.entry_id and command.playback_started_at is not None and command.playback_started_at > 0:
+                self.record_played(command.entry_id, command.playback_started_at)
+            elif action == 'record_played':
+                raise HTTPException(422, '补记已唱需要待唱编号和开唱时间')
             return self.snapshot()
+        if action == 'finish' and entry is None:
+            raise HTTPException(422, '切歌需要待唱编号')
         if action == 'finish' and self.describe(entry)['status'] != 'completed':
             return self.snapshot()  # Skipping an unprepared song must not delete it.
         if action in ('pause', 'seek', 'ready', 'buffering', 'next') and command.entry_id != state['current_id']:

@@ -15,9 +15,10 @@ export function mountPreview(container, song, acquireAudio, onError) {
   container.replaceChildren(video, controls);
   const entry = {...song, id:song.job_id};
   let playing = false, silent = false, singing = false, position = 0, generation = 0;
+  let mayTransfer = true, owns;
   function renderButtons() {
     button.textContent = playing ? '暂停' : singing ? '静音预览' : '播放';
-    listen.hidden = !singing && !silent;
+    listen.hidden = singing ? !mayTransfer : !silent;
     listen.textContent = singing ? '暂停演唱并试听' : '有声试听';
   }
   const update = value => {
@@ -35,8 +36,9 @@ export function mountPreview(container, song, acquireAudio, onError) {
     renderButtons();
   };
   const player = new Player(video, update, () => { pause(); update(0); });
-  const start = async (muted, automatic = false) => {
+  const start = async (muted, unlocked) => {
     const token = ++generation;
+    const active = () => token === generation && owns();
     playing = true;
     silent = muted;
     renderButtons();
@@ -48,24 +50,27 @@ export function mountPreview(container, song, acquireAudio, onError) {
         await video.play();
         return;
       }
-      if (automatic) await player.resumeAudio();
-      else await player.unlock();
-      if (token !== generation) return;
+      await unlocked;
+      if (!active()) return;
       await player.load(entry, position);
-      if (token !== generation) return;
+      if (!active()) return;
       await player.apply({current_id:entry.id, position, playing:true, started_at:Date.now()/1000,
-        levels:{instrumental:1, backing_vocals:1, lead_vocals:0}}, 0);
+        levels:{instrumental:1, backing_vocals:1, lead_vocals:0}}, 0, active);
     } catch (error) {
       if (token === generation) { pause(); onError(error); }
     }
   };
   const audition = async transfer => {
-    const token = generation;
-    if (!await acquireAudio(transfer) || token !== generation) return;
+    const token = ++generation;
+    const unlocked = player.unlock();
+    unlocked.catch(() => {}); // A cancelled handoff doesn't need the result.
+    const granted = await acquireAudio(transfer);
+    if (token !== generation || !granted?.()) return;
+    owns = granted;
     if (playing) pause();
-    start(false);
+    start(false, unlocked);
   };
-  player.onBuffering = value => { pause(); update(value); start(false, true); };
+  player.onBuffering = value => { pause(); update(value); if (owns()) start(false); };
   player.onError = error => { pause(); onError(error); };
   video.ontimeupdate = () => { if (silent) update(video.currentTime); };
   video.onended = () => { if (silent && video.ended) { pause(); update(0); } };
@@ -81,8 +86,9 @@ export function mountPreview(container, song, acquireAudio, onError) {
   video.preload = 'none';
   update(0);
   return {
-    sync(isSinging, ownsAudio) {
+    sync(isSinging, ownsAudio, allowTransfer = true) {
       singing = isSinging;
+      mayTransfer = allowTransfer;
       if (playing && !silent && (singing || !ownsAudio)) pause();
       renderButtons();
     },

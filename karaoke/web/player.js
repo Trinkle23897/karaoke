@@ -7,18 +7,24 @@ import {StemStream} from './stem-stream.js';
 // A keyboard or assistive click has no press, so it aims where it is now.
 export function bindAimedButton(button, act, aim, press = () => {}) {
   let held;
-  button.onpointerdown = () => { held = {target:aim(), value:press()}; };
+  button.onpointerdown = event => { held = {target:aim(), value:press(event)}; };
   button.onpointercancel = () => { held = null; };
   button.onclick = event => {
-    const {target, value} = held && event.detail ? held : {target:aim(), value:press()};
+    const {target, value} = held && event.detail ? held : {target:aim(), value:press(event)};
     held = null;
     act(event, target, value);
   };
 }
 
 // Both screens step from the displayed value without waiting for sound or an acknowledgement.
-export function pitchSteps({shown, send}) {
-  return (step, target) => send(Math.max(-6, Math.min(6, shown() + step)), target);
+export function stepPitch(state, step) {
+  return Math.max(-6, Math.min(6, (state.pitch_semitones || 0) + step));
+}
+
+export function leadLevel({levels, lead_restore}, step = 0) {
+  const value = levels.lead_vocals;
+  if (!step) return value > 0 ? 0 : lead_restore;
+  return Math.max(0, Math.min(1, (Math.round(value * 100) + step) / 100));
 }
 
 // A song button acts only on the song it was pressed on, once per tap.

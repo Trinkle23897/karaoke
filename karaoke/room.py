@@ -2,7 +2,6 @@
 import asyncio
 import hashlib
 import json
-import secrets
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
@@ -52,10 +51,11 @@ class RoomCommand(BaseModel):
 REMOTE_ID = r'^[\w.:-]{1,80}$'
 # A display's own secret; its public ID is derived from it, so a remote that
 # can see the ID can neither report as that display nor take the ID over. The
-# key travels only in a registration body; streams and reports use a cookie
-# that lasts as long as the session, so no URL or access log carries it.
+# key travels only in a registration body. The cookie identifies the browser,
+# while the session and registration number distinguish successive owners.
 REMOTE_KEY = r'^[\w-]{16,80}$'
 REMOTE_COOKIE = 'karaoke_display'
+COMMAND_ID = r'^[\w.-]{1,60}:[1-9][0-9]{0,15}$'
 
 
 def remote_id(key):
@@ -65,11 +65,13 @@ def remote_id(key):
 class RemoteCommand(BaseModel):
     """Absolute values only: delivering a command twice must not toggle twice."""
     model_config = ConfigDict(extra='forbid')
-    command_id: str = Field(pattern=REMOTE_ID)
+    command_id: str = Field(pattern=COMMAND_ID)
     session: str = Field(pattern=REMOTE_ID)
     selection: int = Field(ge=0, strict=True)
+    revision: int = Field(ge=0, strict=True)
     action: Literal['play', 'pause', 'restart', 'next', 'remove', 'seek', 'skip_intro', 'lead', 'pitch']
     entry_id: str | None = Field(default=None, max_length=80)
+    remove_id: str | None = Field(default=None, min_length=1, max_length=80)
     position: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     level: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     pitch_semitones: int | None = Field(default=None, ge=-6, le=6, strict=True)
@@ -80,9 +82,9 @@ class RemoteCommand(BaseModel):
     def complete(self):
         # Waiting to sing has no song: play keeps waiting, pause stops, and the
         # lead level carries over. The display refuses each once a song arrives.
-        if self.entry_id is None and self.action not in ('play', 'pause', 'lead'):
+        if self.entry_id is None and self.action not in ('play', 'pause', 'lead', 'remove'):
             raise ValueError('entry_id is required')
-        value = dict(seek='position', lead='level', pitch='pitch_semitones').get(self.action)
+        value = dict(seek='position', lead='level', pitch='pitch_semitones', remove='remove_id').get(self.action)
         if value and getattr(self, value) is None:
             raise ValueError(f'{value} is required')
         return self
@@ -90,8 +92,15 @@ class RemoteCommand(BaseModel):
 
 class RemoteResult(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    command_id: str = Field(pattern=REMOTE_ID)
-    status: Literal['applied', 'stale', 'expired', 'locked', 'unavailable', 'passed', 'failed']
+    command_id: str = Field(pattern=COMMAND_ID)
+    status: Literal['applied', 'stale', 'expired', 'locked', 'unavailable', 'passed', 'failed', 'timeout']
+
+
+class LocalRevisions(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    transport: int = Field(ge=0, strict=True)
+    lead: int = Field(ge=0, strict=True)
+    pitch: int = Field(ge=0, strict=True)
 
 
 class RemoteState(BaseModel):
@@ -99,6 +108,7 @@ class RemoteState(BaseModel):
     session: str = Field(pattern=REMOTE_ID)
     seq: int = Field(ge=0)
     selection: int = Field(ge=0, strict=True)
+    revisions: LocalRevisions
     # The display's intent, apart from whether its browser can make sound now.
     playing: bool = False
     phase: Literal['locked', 'idle', 'waiting', 'loading', 'playing', 'paused', 'error']
@@ -111,17 +121,20 @@ class RemoteState(BaseModel):
     pitch: int = Field(ge=-6, le=6)
     intro_start: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     all_skipped: bool = False
+    queue_pending: bool = False
     results: list[RemoteResult] = Field(default=[], max_length=32)
 
 
 class RemoteRegister(BaseModel):
     model_config = ConfigDict(extra='forbid')
     key: str = Field(pattern=REMOTE_KEY)
+    instance: str = Field(pattern=REMOTE_ID)
+    generation: int = Field(gt=0, strict=True)
     session: str = Field(pattern=REMOTE_ID)
     name: str = Field(default='播放屏', min_length=1, max_length=40)
 
 
-class RemoteLeave(BaseModel):
+class RemoteSession(BaseModel):
     model_config = ConfigDict(extra='forbid')
     session: str = Field(pattern=REMOTE_ID)
 
@@ -250,10 +263,13 @@ class RemoteDisplay:
     token: str = ''
     streams: set = field(default_factory=set)
     mailbox: list = field(default_factory=list)
+    submitted: dict = field(default_factory=dict)
+    through: int = 0
     seq: int = -1
     state: dict | None = None
     results: deque = field(default_factory=lambda: deque(maxlen=16))
     timer: Any = None
+    expiry: Any = None
 
 
 class RemoteHub:
@@ -264,7 +280,10 @@ class RemoteHub:
     """
     EXPIRES, GRACE, LIMIT = 5, 3, 16
 
-    def __init__(self):
+    def __init__(self, instance):
+        self.instance = instance
+        self.generations = {}
+        self.encoded = None
         self.displays, self.tokens, self.watchers, self.version = {}, {}, set(), 0
 
     @staticmethod
@@ -274,23 +293,29 @@ class RemoteHub:
                 queue.put_nowait(True)
 
     def changed(self):
+        self.encoded = None
         self.version += 1
         self.wake(self.watchers)
 
-    def register(self, key, session, name):
-        """Prove the key and get a cookie token for this session's stream and reports."""
+    def register(self, key, session, name, generation, instance):
+        if self.instance != instance:
+            raise HTTPException(409, '服务已重启，请重新连接')
         display_id = remote_id(key)
         display = self.displays.get(display_id)
-        if display is None or display.session != session:
-            # A tab handover or a new opt-in starts over; older commands die with it.
+        latest = self.generations.get(display_id, 0)
+        if display and display.session == session and generation == latest:
+            if display.state and name != display.name:
+                self.changed()
+            display.name = name
+        else:
+            if generation <= latest or (display and display.session == session):
+                raise HTTPException(409, '播放屏注册已过期')
             if display:
                 self.forget(display)
-            display = self.displays[display_id] = RemoteDisplay(session, name, display_id)
-            self.changed()
-        display.name = name
-        self.tokens.pop(display.token, None)
-        display.token = secrets.token_urlsafe(24)
-        self.tokens[display.token] = display
+            self.generations[display_id] = generation
+            # A late Set-Cookie from this browser cannot overwrite a newer grant.
+            token = hashlib.sha256(b'karaoke-display\0' + key.encode()).hexdigest()
+            display = self.displays[display_id] = self.tokens[token] = RemoteDisplay(session, name, display_id, token)
         if not display.streams:
             self.offline(display)  # A registration that never connects does not linger.
         return display.token
@@ -307,14 +332,16 @@ class RemoteHub:
         return display
 
     def forget(self, display):
+        if self.displays.get(display.ident) is not display:
+            return
         if display.timer:
             display.timer.cancel()
+        if display.expiry:
+            display.expiry.cancel()
         self.tokens.pop(display.token, None)
-        if self.displays.get(display.ident) is display:
-            del self.displays[display.ident]
+        del self.displays[display.ident]
+        if display.state:
             self.changed()
-        # A stream still open for it, e.g. a tab whose registration a late one
-        # from another tab replaced, learns that it must register again.
         self.wake(display.streams)
 
     def offline(self, display):
@@ -343,49 +370,78 @@ class RemoteHub:
             raise HTTPException(409, '播放屏已换到另一个标签页')
         return display
 
-    def command(self, display_id, command):
-        display, now = self.find(display_id, command.session), time.time()
-        display.mailbox = [item for item in display.mailbox if item['expires_at'] > now]
-        if any(item['command_id'] == command.command_id for item in display.mailbox):
-            return
-        if len(display.mailbox) >= self.LIMIT:
-            raise HTTPException(429, '操作太快，请稍后再试')
-        display.mailbox.append(dict(command.model_dump(exclude_none=True), expires_at=now+self.EXPIRES))
-        self.wake(display.streams)
-
-    def report(self, token, state):
+    def owner(self, token, session):
         display = self.tokens.get(token or '')
         if display is None:
             raise HTTPException(404, '播放屏已断开')
-        if display.session != state.session:
-            raise HTTPException(409, '播放屏已换到另一个标签页')
+        return self.find(display.ident, session)
+
+    def expire(self, display):
+        if display.expiry:
+            display.expiry.cancel()
+            display.expiry = None
+        now = time.monotonic()
+        while display.mailbox:
+            item = display.mailbox[0]
+            delay = item['deadline'] - now
+            if delay > 0:
+                display.expiry = asyncio.get_running_loop().call_later(delay, self.expire, display)
+                break
+            display.mailbox.pop(0)
+            # If it was claimed, a lost reply doesn't tell us whether it ran.
+            if not item['claimed']:
+                display.results.append(dict(command_id=item['body']['command_id'], status='expired'))
+                self.changed()
+
+    def command(self, display_id, command):
+        display = self.find(display_id, command.session)
+        sender, sequence = command.command_id.split(':')
+        if int(sequence) <= display.submitted.get(sender, 0):
+            return
+        self.expire(display)
+        if len(display.mailbox) >= self.LIMIT:
+            raise HTTPException(429, '操作太快，请稍后再试')
+        display.submitted[sender] = int(sequence)
+        display.through += 1
+        display.mailbox.append(dict(body=command.model_dump(exclude_none=True), order=display.through,
+                                    deadline=time.monotonic()+self.EXPIRES, claimed=False))
+        if not display.expiry:
+            self.expire(display)
+        self.wake(display.streams)
+
+    def claim(self, token, session):
+        display = self.owner(token, session)
+        self.expire(display)
+        commands = []
+        for item in display.mailbox:
+            remaining = int(1000 * (item['deadline'] - time.monotonic()))
+            if remaining > 0:
+                item['claimed'] = True
+                commands.append(dict(item['body'], order=item['order'], remaining_ms=remaining))
+        return commands
+
+    def report(self, token, state):
+        display = self.owner(token, state.session)
         if state.seq <= display.seq:
             raise HTTPException(409, '播放状态已过期')
         data = state.model_dump(exclude={'session', 'seq', 'results'})
-        results = [result.model_dump() for result in state.results]
-        done = {result['command_id'] for result in results}
-        display.mailbox = [item for item in display.mailbox if item['command_id'] not in done]
-        display.seq, display.state = state.seq, data
         known = {result['command_id'] for result in display.results}
-        display.results.extend(result for result in results if result['command_id'] not in known)
-        self.changed()
-
-    @staticmethod
-    def commands(display, sent):
-        """Unacknowledged commands, so a reopened stream delivers them again."""
-        now = time.time()
-        # Remember only what is still waiting, or one long stream keeps every ID.
-        sent.intersection_update(item['command_id'] for item in display.mailbox)
-        for item in display.mailbox:
-            if item['command_id'] not in sent and item['expires_at'] > now:
-                sent.add(item['command_id'])
-                yield f'event: remote_command\ndata: {RoomFeed.encode(item)}\n\n'.encode()
+        results = {result.command_id: result.model_dump() for result in state.results if result.command_id not in known}
+        display.seq = state.seq
+        if results:
+            display.mailbox = [item for item in display.mailbox if item['body']['command_id'] not in results]
+            self.expire(display)
+            display.results.extend(results.values())
+        if display.state != data or results:
+            display.state = data
+            self.changed()
 
     def snapshot(self):
-        displays = [dict(id=ident, name=display.name, session=display.session, state=display.state,
-                         results=list(display.results))
-                    for ident, display in self.displays.items() if display.state]
-        return f'event: remote\ndata: {RoomFeed.encode(dict(displays=displays))}\n\n'.encode()
+        if self.encoded is None:
+            displays = [dict(id=d.ident, name=d.name, session=d.session, state=d.state, results=list(d.results))
+                        for d in self.displays.values() if d.state]
+            self.encoded = f'event: remote\ndata: {RoomFeed.encode(dict(displays=displays))}\n\n'.encode()
+        return self.encoded
 
 
 class Room:
@@ -393,7 +449,7 @@ class Room:
         self.store, self.worker, self.version, self.updates = store, worker, version, updates
         self.playing_connections = Counter()
         self.feed = RoomFeed(self)
-        self.remote = RemoteHub()
+        self.remote = RemoteHub(self.feed.stream)
         with store.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS room (id INTEGER PRIMARY KEY, state TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS removed_songs (id TEXT PRIMARY KEY, job_id TEXT NOT NULL) WITHOUT ROWID')
@@ -466,7 +522,7 @@ class Room:
             if not row:
                 return
             state = json.loads(db.execute('SELECT state FROM room WHERE id=1').fetchone()[0])
-            if any(e['id'] == entry_id for e in state['entries']) or any(e['id'] == entry_id for e in state['history']):
+            if any(e['id'] == entry_id for e in state['entries']) or any(e['id'] == entry_id for e in state.setdefault('history', [])):
                 return
             self.remember_song(state, dict(id=entry_id, job_id=row[0], played_at=min(time.time(), started_at)))
             state['revision'] += 1
@@ -517,7 +573,7 @@ class Room:
         return {**state, 'entries': [self.describe(e, by_id.get(e['job_id']), catalog=catalog)
                                    for e in state['entries']],
                 'playing_entry_ids': [e['id'] for e in state['entries'] if self.playing_connections[e['id']]],
-                'server_time': time.time(), 'preparation_job': self.worker.current,
+                'server_time': time.time(), 'playback_protocol': 1, 'preparation_job': self.worker.current,
                 'preparation_jobs': list(self.worker.processes),
                 'storage': self.store.cache.snapshot(), 'library': self.library(jobs=jobs, featured=featured)}
 
@@ -534,7 +590,7 @@ class Room:
             if self.playing_connections[playing] == 1:
                 self.updates.publish()
 
-        previous, watched, sent = None, None, set()
+        previous, watched, sent = None, None, 0
         queue = asyncio.Queue(maxsize=1)
         # display is (cookie token, session). The page learns whether the
         # server knows it: ready to report, or asked to prove its key first,
@@ -545,7 +601,7 @@ class Room:
             self.remote.watchers.add(queue)
 
         def snapshot():
-            nonlocal previous, watched, announce, registered
+            nonlocal previous, watched, sent, announce, registered
             frame = self.feed.frame(previous, leased)
             previous = self.feed.generation
             yield from frame
@@ -556,9 +612,14 @@ class Room:
                 registered, announce = None, True
             if announce:
                 announce = False
-                yield f'event: remote_{"ready" if registered else "register"}\ndata: {{}}\n\n'.encode()
-            if registered:
-                yield from self.remote.commands(registered, sent)
+                if registered:
+                    yield f'event: remote_ready\ndata: {RoomFeed.encode(dict(id=registered.ident))}\n\n'.encode()
+                else:
+                    yield b'event: remote_register\ndata: {}\n\n'
+            if registered and registered.mailbox and sent < registered.through:
+                sent = registered.through
+                signal = RoomFeed.encode(dict(session=registered.session, through=sent))
+                yield f'event: remote_command\ndata: {signal}\n\n'.encode()
             if watch and watched != self.remote.version:
                 watched = self.remote.version
                 yield self.remote.snapshot()

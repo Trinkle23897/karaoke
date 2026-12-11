@@ -55,8 +55,8 @@ from .room import (
     REMOTE_ID,
     AddSong,
     RemoteCommand,
-    RemoteLeave,
     RemoteRegister,
+    RemoteSession,
     RemoteState,
     Room,
     RoomCommand,
@@ -959,7 +959,7 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
         if payload.action in ('remove', 'finish', 'record_played', 'next', 'select', 'retry', 'reprepare', 'reorder'):
             logging.getLogger('uvicorn.error').info('Queue command action=%s entry=%s revision=%s removed=%s',
                 payload.action, payload.entry_id, state['revision'], json.dumps(removed))
-        retired = before - {e['job_id'] for e in state['entries']}
+        retired = before - {e['job_id'] for e in state['entries']} if payload.action != 'record_played' else set()
         for job_id in retired:
             # Finish cleanup even if the deleting browser disconnects.
             await asyncio.shield(worker.cancel_unneeded(job_id))
@@ -978,11 +978,16 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
     # A display proves its key once, in a body, and then uses a session cookie;
     # remotes only ever see the ID derived from the key.
     @app.post('/v1/remote/display/register')
-    async def remote_register(payload: RemoteRegister):
+    async def remote_register(payload: RemoteRegister, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
+        cookie = room.remote.register(**payload.model_dump())
         response = JSONResponse(dict(id=remote_id(payload.key)))
-        response.set_cookie(REMOTE_COOKIE, room.remote.register(payload.key, payload.session, payload.name),
-                            path='/v1/', httponly=True, samesite='strict')
+        if token != cookie:
+            response.set_cookie(REMOTE_COOKIE, cookie, path='/v1/', httponly=True, samesite='strict')
         return response
+
+    @app.post('/v1/remote/display/claim')
+    async def remote_claim(payload: RemoteSession, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
+        return room.remote.claim(token, payload.session)
 
     @app.post('/v1/remote/display/state')
     async def remote_state(payload: RemoteState, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
@@ -990,7 +995,7 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
         return dict(seq=payload.seq)
 
     @app.post('/v1/remote/display/leave')
-    async def remote_leave(payload: RemoteLeave, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
+    async def remote_leave(payload: RemoteSession, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
         room.remote.leave(token, payload.session)
         return dict(left=True)
 

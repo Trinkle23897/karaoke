@@ -23,8 +23,7 @@ export function applyRoomPatch(current, patch) {
 }
 
 // Posts JSON when given a body. A failure is an Error with the HTTP status.
-export async function request(path, body, timeout = 0) {
-  const controller = new AbortController();
+export async function request(path, body, timeout = 0, controller = new AbortController()) {
   const timer = timeout ? setTimeout(() => controller.abort(), timeout) : null;
   try {
     const response = await fetch(path, {signal:controller.signal, ...(body ?
@@ -52,6 +51,7 @@ export class RoomEvents {
     const first = !this.room;
     if (first && !fromStream) return;
     if (!first && isStaleRoomSnapshot(room, this.room)) return;
+    if (fromStream) this.instance = room.stream;
     this.room = room;
     this.receive(room, first);
   }
@@ -198,7 +198,7 @@ export class PlaybackTabs {
   }
   owns(session) {
     const current = this.read();
-    return current.owner === this.id && (session === undefined || current.session === session);
+    return !this.claiming && current.owner === this.id && (session === undefined || current.session === session);
   }
   write(playback, {claim = false, release = false, expectedSession, abandoned = false} = {}) {
     const current = this.read();
@@ -207,11 +207,15 @@ export class PlaybackTabs {
     const record = {revision:current.revision+1, change, session:claim ? change : current.session,
       owner:release ? null : this.id, playback};
     const value = JSON.stringify(record);
-    try { this.storage?.setItem(this.key, value); } catch { return false; }
+    try { this.storage?.setItem(this.key, value); } catch {
+      // Do not commit a shared grant if its record could not be saved.
+      if (claim && !this.raw) this.storage = null;
+      return false;
+    }
     // The saved record must not share mutable levels or pending operations with the player.
     this.record = JSON.parse(value);
     this.raw = value;
-    if (claim) {
+    if (claim && this.storage) {
       try { this.tabStorage?.setItem('karaokePlayback', JSON.stringify({session:record.session})); } catch { /* Optional. */ }
     }
     return true;
@@ -267,12 +271,13 @@ export class PlaybackTabs {
         if (pending !== this.claiming || (previous && previous !== expectedSession)) return null;
         const {playback} = this.read();
         // A fresh tab may bring the display back online, but must stay silent.
-        const value = restore && saved === null ? {...playback, playing:false} : playback;
+        const value = restore && (saved === null || !this.raw) ? {...playback, playing:false} : playback;
         return this.write(value, {claim:true, expectedSession, abandoned}) ? this.record.session : null;
       };
       if (!this.storage) return Boolean(claim());
       try {
-        return await this.grant(claim);
+        const shared = await this.grant(claim);
+        return pending === this.claiming && (shared || (!this.storage && Boolean(claim())));
       } catch (error) {
         // Private browsing can deny IndexedDB entirely. Never fall back over
         // another tab's grant; an isolated page only starts on a local tap.
@@ -285,6 +290,7 @@ export class PlaybackTabs {
     return this.claiming = pending;
   }
   suspend(playback) {
+    if (this.claiming) playback = {...this.read().playback, playing:false};
     this.claiming = null;
     this.checkRelease?.();
     this.channel?.close();
@@ -305,7 +311,8 @@ export class LocalPlayback {
     this.entry = saved?.entry?.id && saved.entry.job_id ? saved.entry : null;
     this.selection = saved?.selection || 0;
     this.roomRevision = saved?.room_revision || 0;
-    this.state = {playing:saved?.playing === true, position:bounded(saved?.position, 0, Infinity, 0), started_at:null,
+    this.state = {playing:saved?.playing === true, load_error:saved?.load_error || '',
+      position:bounded(saved?.position, 0, Infinity, 0), started_at:null,
       levels:{instrumental:1, backing_vocals:1, lead_vocals:bounded(saved?.levels?.lead_vocals, 0, 1, 0)},
       pitch_semitones:Math.round(bounded(saved?.pitch_semitones, -6, 6, 0))};
     this.playedAt = saved?.played_at || null;
@@ -313,7 +320,7 @@ export class LocalPlayback {
     this.live = false;
     this.livePosition = null;
     this.skipped = new Set(saved?.skipped_ids || []);
-    this.leadRestore = this.state.levels.lead_vocals || bounded(saved?.lead_restore, 0, 1, 1) || 1;
+    this.state.lead_restore = this.state.levels.lead_vocals || bounded(saved?.lead_restore, 0, 1, 1) || 1;
     // Older builds could infer a finish from a missing row in a stale snapshot.
     this.pendingFinishes = (saved?.pending_finishes || []).map(item =>
       !item.action || (saved.room_revision == null && item.action === 'finish' && item.playback_started_at != null)
@@ -321,6 +328,7 @@ export class LocalPlayback {
   }
 
   reconcile(room, clockOffset = 0, owner = true) {
+    this.canRecord = room.playback_protocol === 1;
     this.behind = room.revision < this.roomRevision;
     if (!this.behind) {
       this.roomRevision = room.revision ?? this.roomRevision;
@@ -360,7 +368,7 @@ export class LocalPlayback {
     this.entry = entry;
     // Playing is this browser's intent. An empty queue waits without a clock;
     // finishing the last song must not discard the request to keep singing.
-    Object.assign(this.state, {position:0, playing, started_at:null, pitch_semitones:0});
+    Object.assign(this.state, {position:0, playing, started_at:null, load_error:'', pitch_semitones:0});
     this.playedAt = null;
     this.positioned = false;
     this.live = false;
@@ -404,13 +412,17 @@ export class LocalPlayback {
     return finished;
   }
 
-  // Entry IDs make finish idempotent on the server. Persist the original command
-  // until acknowledged, including across refresh or an audio-owner handoff.
+  get nextFinish() {
+    return this.pendingFinishes.find(({action}) =>
+      action === 'finish' || action === 'remove' || (action === 'record_played' && this.canRecord));
+  }
+
+  // Keep the original action until acknowledged, even across browser handoff.
   async flushFinishes(send, accept, owns = () => true) {
     if (this.flushing) return this.flushing;
     this.flushing = (async () => {
       while (owns() && !this.behind) {
-        const finished = this.pendingFinishes.find(item => item.action !== 'confirm');
+        const finished = this.nextFinish;
         if (!finished) break;
         const updated = await send(finished);
         if (!owns()) return;
@@ -424,7 +436,7 @@ export class LocalPlayback {
   command(action, extra, entries, clockOffset = 0) {
     const state = this.state;
     if (extra.entry_id !== undefined && extra.entry_id !== (this.entry?.id ?? null)) return null;
-    if (this.behind && !['lead','toggle_lead','pitch','pause','play'].includes(action)) return null;
+    if (this.behind && !['lead','pitch','pause','play'].includes(action)) return null;
     let finished;
     if (action === 'remove' && extra.remove_id && extra.remove_id !== this.entry?.id) {
       if (this.isFinished(extra.remove_id) || !entries.some(e => e.id === extra.remove_id)) return null;
@@ -442,17 +454,20 @@ export class LocalPlayback {
       }
       const target = entries.find(entry => entry.id !== this.entry?.id && !this.skipped.has(entry.id) && !this.isFinished(entry.id));
       this.select(target || null, state.playing);
-    } else if (action === 'lead' || action === 'toggle_lead') {
-      const level = action === 'toggle_lead' ? (state.levels.lead_vocals > 0 ? 0 : this.leadRestore) : extra.level;
-      state.levels.lead_vocals = bounded(level, 0, 1, state.levels.lead_vocals);
-      if (state.levels.lead_vocals > 0) this.leadRestore = state.levels.lead_vocals;
+    } else if (action === 'lead') {
+      state.levels.lead_vocals = bounded(extra.level, 0, 1, state.levels.lead_vocals);
+      if (state.levels.lead_vocals > 0) state.lead_restore = state.levels.lead_vocals;
     } else if (action === 'pitch') {
       state.pitch_semitones = extra.pitch_semitones;
     } else if (action === 'play') {
       if (this.allSkipped) this.skipped.clear();
+      state.load_error = '';
       state.playing = true;
     } else if (action === 'pause' || action === 'load_error') {
-      if (action === 'load_error') this.positioned = true; // Retry this selection, even before the first frame.
+      if (action === 'load_error') {
+        this.positioned = true; // Retry this selection, even before the first frame.
+        state.load_error = extra.message;
+      }
       Object.assign(state, {position:this.position(), playing:false, started_at:null});
       this.live = false;
       this.livePosition = null;
@@ -474,9 +489,9 @@ export class LocalPlayback {
   }
 
   save() {
-    return {entry:this.entry, selection:this.selection, room_revision:this.roomRevision,
-      playing:this.state.playing, position:this.position(), positioned:this.positioned, levels:this.state.levels,
-      pitch_semitones:this.state.pitch_semitones, lead_restore:this.leadRestore,
+    const {started_at, ...state} = this.state; // A new owner must establish its own output clock.
+    return {...state, entry:this.entry, selection:this.selection, room_revision:this.roomRevision,
+      position:this.position(), positioned:this.positioned,
       played_at:this.playedAt, pending_finishes:this.pendingFinishes, skipped_ids:[...this.skipped]};
   }
 }

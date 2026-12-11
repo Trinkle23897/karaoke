@@ -104,6 +104,7 @@
         <button id="history-tab" data-queue-tab="history" role="tab" aria-selected="false" aria-controls="history-panel" tabindex="-1">已唱 <span id="history-count">00</span></button>
       </div></div>
       <section id="upcoming-panel" class="queue-content" role="tabpanel" aria-labelledby="upcoming-tab">
+        <div class="remote-queue-tools" id="remote-queue-tools" hidden><span id="remote-note" role="status"></span><button id="remote-manage">只管理歌单</button></div>
         <span class="queue-badge" id="queue-badge" hidden></span>
         <nav class="pagination queue-pagination" id="queue-pagination" aria-label="待唱分页" hidden><button data-page-step="-1" aria-label="待唱上一页"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></button><select aria-label="待唱页码"></select><button data-page-step="1" aria-label="待唱下一页"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></button></nav>
         <div id="queue-list" class="queue-list"></div>

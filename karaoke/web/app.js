@@ -1,4 +1,4 @@
-import { Player, bindAimedButton, bindSeek, bindSongButton, pitchSteps } from './player.js';
+import { Player, bindAimedButton, bindSeek, bindSongButton, stepPitch, leadLevel } from './player.js';
 import { mountPreview } from './preview.js';
 import { RemoteControl, RemoteDisplay, REMOTE_ERRORS } from './remote.js';
 import { LocalPlayback, PlaybackTabs, RoomEvents, queueToTop, queueTopCandidates, preparationRetry, request } from './room-state.js';
@@ -20,7 +20,7 @@ let finishRetry, finishSending, finishDelay = 1000, queueSyncError = false, conn
 let lastPlaybackSave = 0;
 const stages = {download:'下载音频', download_video:'下载视频', verify_video:'校验视频', decode_audio:'提取音频', decode_native:'准备音频母版', separate_music:'分离伴奏', separate_lead:'分离主唱', package_two_stems:'整理音轨', package_three_stems:'整理音轨', resample_vocals:'整理人声', transcribe:'识别歌词', prepare_lyrics:'整理歌词', detect_language:'确认演唱语言', align_words:'对齐歌词', align_phonemes:'对齐起唱时间', align_repeats:'检查重复段落', align_context:'校准字幕', validate_timing:'核对起唱时间', render:'生成字幕画面', mux_video:'合成字幕 MV'};
 let state = {entries:[], current_id:null, playing:false, position:0, started_at:null, levels:{instrumental:1,backing_vocals:1,lead_vocals:0}, revision:0};
-let library = [], filter = 'all', view = 'library', clockOffset = 0, loading = false, loadError = '';
+let library = [], filter = 'all', view = 'library', clockOffset = 0, loading = false;
 let indexedEntries, indexedLibrary, renderedLibrary, libraryById = new Map(), libraryBySource = new Map(), positionInQueue = queuePositions([]);
 let toastTimer, librarySignature = '', queueSignature = '', historySignature = '', discoverySignature = '';
 let queueTab = 'upcoming';
@@ -38,9 +38,9 @@ const navigation = createViewHistory(history, () => ({query:$('song-input').valu
   videoSource, searchOrder, catalogueSelection, search:videoSearch.snapshot(), scroll:pendingScroll ?? scrollY}), restoreView);
 const current = () => playback.entry;
 const aim = (group = 'transport') => remote ? remote.target(group) : `${tabs.record.session}:${playback.selection}:${current()?.id}`;
-const playingHere = () => state.playing && (remote || (tabs.owns() && (activated || player.unlocked || !soundLocked())));
-const playAction = () => playingHere() ? 'pause' : 'play';
-const playingEntryId = () => player?.unlocked && playingHere() && current()?.status === 'completed' ? current().id : '';
+const playAction = () => remote ? remote.toggleAction() :
+  state.playing && tabs.owns() && (activated || player.unlocked || !soundLocked()) ? 'pause' : 'play';
+const playingEntryId = () => player?.unlocked && playAction() === 'pause' && current()?.status === 'completed' ? current().id : '';
 const playingEntries = () => [...new Set([...(state.playing_entry_ids || []), playingEntryId()].filter(Boolean))];
 const queueOrder = id => queueToTop(state.entries, id, playingEntries());
 
@@ -98,7 +98,7 @@ async function command(action, extra = {}) {
   if (!owner) {
     const id = current()?.id;
     if (!await claimPlayback()) return null;
-    if (id !== current()?.id && !['lead','toggle_lead','pause'].includes(action)) {
+    if (id !== current()?.id && !['lead','pause'].includes(action)) {
       refreshPlayback();
       toast('歌曲已切换，请重新操作');
       return null;
@@ -124,8 +124,7 @@ function localCommand(action, extra, local = false) {
   if (!events.room || !tabs.owns()) return null;
   observePlayback();
   if (!playback.command(action, extra, events.room.entries, clockOffset)) return null;
-  if (local) display.local?.(action);
-  if (action === 'play') loadError = '';
+  if (local) display.local(action);
   if (['seek','restart','buffering'].includes(action)) run = null;
   return refreshPlayback(true);
 }
@@ -139,8 +138,10 @@ async function roomCommand(action, extra) {
 }
 
 function renderConnection() {
-  $('connection-dot').classList.toggle('online', connected && !queueSyncError);
-  $('connection-text').textContent = queueSyncError ? '队列待同步' : connected ? '在线' : '正在重连';
+  const deferred = tabs && !playback.canRecord && playback.pendingFinishes.some(item => item.action === 'record_played');
+  const pending = deferred || queueSyncError || remote?.display?.state.queue_pending;
+  $('connection-dot').classList.toggle('online', connected && !pending);
+  $('connection-text').textContent = deferred ? '已唱待同步，请更新服务' : pending ? '歌单待同步' : connected ? '在线' : '正在重连';
 }
 
 // The audio device is the only honest signal: after a reload Safari reports
@@ -148,7 +149,7 @@ function renderConnection() {
 const soundLocked = () => player.context?.state !== 'running';
 function displayPhase(startedAt) {
   const song = current();
-  if (loadError) return 'error';
+  if (state.load_error) return 'error';
   if (!state.playing) return !song ? 'idle' : soundLocked() ? 'locked' : 'paused';
   if (soundLocked()) return 'locked';
   if (song?.status !== 'completed') return 'waiting';
@@ -172,25 +173,35 @@ async function remoteCommand(action, extra) {
 }
 
 function remoteStatus() {
+  if (remote.managing) return '只管理歌单';
+  if (events.room && events.room.playback_protocol !== 1) return '请更新播放屏的服务';
   if (remote.phase === 'reconnecting') return '正在重连播放屏';
   if (remote.allSkipped && ['idle','waiting','paused'].includes(remote.phase)) return '待唱歌曲都已跳过';
   return {offline:remote.chosen ? '播放屏已断开' : '没有可遥控的播放屏', choose:'请选择播放屏', locked:'请先在播放屏上点一次播放',
-    error:'播放屏加载失败，点播放重试', loading:'播放屏正在加载', waiting:current() ? '播放屏正在等待歌曲' : '准备好后自动接唱', idle:'请先点歌', paused:'已暂停', playing:'正在播放屏上播放', pending:'等待播放屏确认'}[remote.phase];
+    error:'播放屏加载失败，点播放重试', loading:'播放屏正在加载', waiting:current() ? '播放屏正在等待歌曲' : '准备好后自动接唱', idle:'请先点歌', paused:'已暂停', playing:'正在播放', pending:'等待播放屏确认'}[remote.phase];
 }
 
+const screenCode = id => id?.slice(-4).toUpperCase();
 function renderRemote() {
   const {displays, display:target, chosen} = remote;
-  $('now-artist').textContent = target && remote.phase !== 'locked' ? `遥控 ${target.name}` : remoteStatus();
-  const named = name => displays.filter(item => item.name === name);
-  const options = [...displays.map(item => [item.id, item.name + (named(item.name).length > 1 ? ` ${named(item.name).indexOf(item)+1}` : '') +
-    (['playing','loading'].includes(item.state.phase) ? '（播放中）' : '')]), ...(chosen && !target ? [[chosen, '已断开的播放屏']] : [])];
+  const code = screenCode(chosen), name = remote.name || '播放屏';
+  $('now-artist').textContent = !code || remote.managing ? remoteStatus() :
+    target && remote.phase !== 'locked' ? `遥控 ${code} · ${name}` : `${code} · ${remoteStatus()}`;
+  const options = displays.map(item => [item.id, `${screenCode(item.id)} · ${item.name}` +
+    (item !== target && item.state.phase === 'playing' ? '（播放中）' : '')]);
+  if (chosen && !target && !remote.managing) options.push([chosen, `${code} · ${name}（离线）`]);
   if (!chosen) options.unshift(['', '请选择播放屏']);
   const signature = JSON.stringify([options, chosen]);
   if ($('remote-target').dataset.signature !== signature) {
     $('remote-target').dataset.signature = signature;
     $('remote-target').replaceChildren(...options.map(([id, name]) => new Option(name, id, false, id === (chosen || ''))));
   }
-  $('remote-target').hidden = options.length < 2;
+  $('remote-target').hidden = options.length < 2 || Boolean(remote.managing);
+  $('remote-queue-tools').hidden = Boolean(target);
+  $('remote-manage').textContent = remote.managing ? '返回遥控' : '只管理歌单';
+  $('remote-note').textContent = remote.managing ? '移除只改待唱，已开唱的设备可继续唱' :
+    `${remoteStatus()}，暂时不能移除歌曲`;
+  renderConnection();
   $('lead-toggle').disabled = !target;
   if (!target) for (const id of ['play-toggle','transport-restart','seek','lead-down','lead-up','pitch-down','pitch-up'])
     $(id).disabled = true;
@@ -199,10 +210,11 @@ function renderRemote() {
 }
 
 function updateRemoteCover(song) {
-  $('skip-intro').toggleAttribute('hidden', introSkipTarget() === null);
+  $('skip-intro').toggleAttribute('hidden', remote.introSkipTarget() === null);
   $('screen-start').toggleAttribute('hidden', true);
   $('screen-cover').toggleAttribute('hidden', false);
-  const status = remote.display && remote.phase !== 'pending' && song && song.status !== 'completed' ? statusText(song) : remoteStatus();
+  const status = remote.display?.state.queue_pending ? '歌单待同步' :
+    remote.display && remote.phase !== 'pending' && song && song.status !== 'completed' ? statusText(song) : remoteStatus();
   if ($('screen-status').textContent !== status) $('screen-status').textContent = status;
   const retry = preparationRetry(song);
   $('screen-retry').toggleAttribute('hidden', !retry || retry.action !== 'retry' || !state.entries.some(e => e.id === song.id));
@@ -210,8 +222,11 @@ function updateRemoteCover(song) {
 
 function renderRemoteToggle() {
   const {enabled} = displaySettings(), stuck = enabled && display?.stuck;
-  $('remote-toggle').disabled = !tabs.storage;
-  $('remote-toggle').textContent = `遥控：${stuck ? '未连上' : enabled ? '开' : '关'}`;
+  const unsupported = events.room && events.room.playback_protocol !== 1;
+  const status = !tabs.storage ? '不可用' : unsupported ? '请更新服务' : !enabled ? '关' : stuck ? '未连上' : !tabs.owns() ? '其他页' :
+    connected && display.confirmed ? screenCode(display.id) : '连接中';
+  $('remote-toggle').disabled = !tabs.storage || unsupported;
+  $('remote-toggle').textContent = `遥控：${status}`;
   $('remote-toggle').title = stuck || '允许同一网络的手机或平板控制这里的播放';
   $('remote-toggle').classList.toggle('is-stuck', Boolean(stuck));
   $('remote-toggle').setAttribute('aria-pressed', String(enabled));
@@ -222,12 +237,14 @@ function setupRemote() {
   $('remote-toggle').hidden = Boolean(remote);
   $('fullscreen').hidden = Boolean(remote);
   if (remote) {
+    $('remote-manage').onclick = () => remote.manage();
     $('remote-target').onchange = event => remote.select(event.target.value);
     setInterval(() => { if (state.started_at !== null && !document.hidden) updateTime(remote.position()); }, 250);
     return;
   }
   renderRemoteToggle();
-  $('remote-toggle').onclick = () => {
+  $('remote-toggle').onclick = async () => {
+    if (!tabs.owns() && (!tabs.claiming || !await tabs.claiming)) return toast('请在当前播放的标签页设置遥控');
     const settings = displaySettings();
     saveDisplaySettings({...settings, enabled:!settings.enabled});
     renderRemoteToggle(); connectEvents();
@@ -236,7 +253,7 @@ function setupRemote() {
 }
 
 async function syncFinished() {
-  if (finishSending || finishRetry || !events.room || !tabs?.owns() || playback.behind || !playback.pendingFinishes.length) return;
+  if (finishSending || finishRetry || !events.room || !tabs?.owns() || playback.behind || !playback.nextFinish) return;
   const sending = finishSending = playback, session = tabs.record.session;
   const owns = () => playback === sending && tabs.owns(session);
   renderNext();
@@ -256,6 +273,7 @@ async function syncFinished() {
     finishSending = null;
     renderNext();
     renderConnection();
+    display.report();
     if (playback !== sending) syncFinished();
   }
 }
@@ -851,9 +869,9 @@ function renderQueue() {
   if (events.room) queuePage = page.page;
   renderQueuePage('queue', page);
   const playing = new Set(playingEntries()), movable = queueTopCandidates(state.entries, [...playing]);
-  const disconnectedEntry = remote && !remote.display ? state.current_id : null;
+  const disconnected = remote && !remote.display && !remote.managing;
   const signature = JSON.stringify([page.songs.map(({stage_progress, active_stages, ...entry}) => entry), page.page,
-    state.current_id, disconnectedEntry, [...playing], page.songs.map(entry => movable.has(entry.id)), playback.pendingFinishes]);
+    state.current_id, disconnected, [...playing], page.songs.map(entry => movable.has(entry.id)), playback.pendingFinishes]);
   if (signature === queueSignature) {
     // Progress pushes must not replace focused buttons or interrupt a click.
     updatePreparationSlots($('queue-list'), page.songs);
@@ -870,7 +888,7 @@ function renderQueue() {
     return `<article class="queue-entry ${active ? 'current' : ''}" data-entry="${escape(entry.id)}"><span class="entry-number">${singing ? '♫' : String(page.offset+i+1).padStart(2,'0')}</span>
       <button class="entry-cover" data-action="preview" aria-label="${active ? '查看播放' : '预览'}：${escape(entry.title)}">${entry.poster ? `<img class="entry-art" src="${escape(entry.poster)}" alt="" loading="lazy">` : `<span class="entry-art">♪</span>`}</button>
       <div class="entry-info"><h3 class="entry-title"><button data-action="preview">${escape(entry.title)}</button></h3><div class="song-info-row"><p class="entry-artist">${escape(entry.artist || 'YouTube 视频')}</p>${finishing ? '<span class="entry-status">等待同步移除</span>' : entry.status === 'failed' ? '' : preparationElapsedHTML(entry) || status || lyricNote(entry)}</div>${entry.status === 'running' ? `<div class="preparation-slot">${preparationHTML(entry)}</div>` : entry.status === 'failed' ? `<p class="entry-error">${escape(statusText(entry))}</p>` : warning}</div>
-      <div class="entry-tools">${retry && !finishing ? `<button data-action="${retry.action}" aria-label="${retry.label}：${escape(entry.title)}">${icon('restart')}${retry.label}</button>` : ''}<button data-action="top" aria-label="置顶：${escape(entry.title)}" ${!finishing && movable.has(entry.id) ? '' : 'disabled'}>${icon('up')}置顶</button><button data-action="remove" aria-label="移除：${escape(entry.title)}" ${finishing || entry.id === disconnectedEntry ? 'disabled' : ''}>${icon('trash')}移除</button></div></article>`;
+      <div class="entry-tools">${retry && !finishing ? `<button data-action="${retry.action}" aria-label="${retry.label}：${escape(entry.title)}">${icon('restart')}${retry.label}</button>` : ''}<button data-action="top" aria-label="置顶：${escape(entry.title)}" ${!finishing && movable.has(entry.id) ? '' : 'disabled'}>${icon('up')}置顶</button><button data-action="remove" aria-label="移除：${escape(entry.title)}" ${finishing || disconnected ? 'disabled' : ''}>${icon('trash')}移除</button></div></article>`;
   }).join('');
 }
 
@@ -904,7 +922,7 @@ function renderHistory() {
 
 function updateTransport() {
   const song = current();
-  const idleTitle = remote && !remote.display ? '等待播放屏' : state.playing ? '等待下一首' : '未播放';
+  const idleTitle = remote?.managing ? '管理待唱歌单' : remote && !remote.display ? '等待播放屏' : state.playing ? '等待下一首' : '未播放';
   $('now-title').textContent = song?.title || idleTitle;
   $('now-artist').textContent = song?.artist || '';
   $('now-art').style.backgroundImage = song?.poster ? `url("${song.poster}")` : '';
@@ -914,15 +932,14 @@ function updateTransport() {
   const poster = song?.poster || '';
   if ($('video').getAttribute('poster') !== poster) $('video').setAttribute('poster', poster);
   $('player-elapsed').innerHTML = preparationElapsedHTML(song) || lyricNote(song);
-  const playing = playingHere();
+  const playing = playAction() === 'pause';
   $('play-icon').setAttribute('href', playing ? '#i-pause' : '#i-play');
-  $('play-toggle').setAttribute('aria-label', playing ? '暂停' : playback.allSkipped ? '唱已跳过的歌' : loadError || remote?.phase === 'error' ? '重试加载' : '播放');
+  $('play-toggle').setAttribute('aria-label', playing ? '暂停' : playback.allSkipped ? '唱已跳过的歌' : state.load_error || remote?.phase === 'error' ? '重试加载' : '播放');
   $('play-toggle').disabled = !song && !state.playing && !playback.allSkipped;
   renderNext();
   $('transport-restart').disabled = $('seek').disabled = song?.status !== 'completed';
   $('seek').max = song?.duration || 1;
   $('duration').textContent = time(song?.duration);
-  $('playing-dot').hidden = !state.playing || song?.status !== 'completed' || (remote && state.started_at === null);
   const pitch = state.pitch_semitones || 0;
   $('pitch-value').textContent = pitch ? `${pitch > 0 ? '+' : '−'}${Math.abs(pitch)}` : '原调';
   $('pitch-value').setAttribute('aria-label', `当前${pitch ? `${pitch > 0 ? '升' : '降'} ${Math.abs(pitch)} 个半音` : '原调'}`);
@@ -933,27 +950,29 @@ function updateTransport() {
   updateCover();
 }
 
-function introSkipTarget() {
-  if (remote) return remote.introSkipTarget();
-  return tabs.owns() && displayPhase(player.outputStart(current(), state.started_at)) === 'playing'
-    ? player.introSkipTarget(playback.position()) : null;
+function introSkipTarget(startedAt = tabs.owns() ? player.outputStart(current(), state.started_at) : null) {
+  return displayPhase(startedAt) === 'playing' ? player.introSkipTarget(playback.position()) : null;
 }
 
 function updateCover() {
   const song = current();
+  const playingHere = state.playing && tabs?.owns();
+  const startedAt = remote ? state.started_at : playingHere ? player.outputStart(song, state.started_at) : null;
+  $('playing-dot').toggleAttribute('hidden', startedAt === null);
   if (remote) { updateRemoteCover(song); return; }
-  const startingVideo = Boolean(player.pendingStart || player.videoPreparation);
-  $('skip-intro').toggleAttribute('hidden', introSkipTarget() === null);
+  const startingVideo = Boolean(player.pendingStart || player.videoPreparation), loadError = state.load_error;
+  $('skip-intro').toggleAttribute('hidden', introSkipTarget(startedAt) === null);
   if (player.anchor === null || player.entry?.id !== song?.id)
     $('opening-countdown').toggleAttribute('hidden', true);
-  const needsSound = state.playing && tabs.owns() && soundLocked();
+  const needsSound = playingHere && soundLocked();
+  const preparing = loading || (playingHere && !needsSound && !player.unlocked);
   const frozen = !state.playing && player.frame && player.matches(song);
   $('screen-cover').toggleAttribute('hidden', Boolean(song?.status === 'completed' && !loading && !startingVideo && !loadError && !needsSound && player.unlocked && (player.ready || frozen)));
   const skipped = playback.allSkipped;
-  const status = loadError || (playback.behind ? '正在同步歌单…' : needsSound ? '请在这里启用声音' : skipped ? '待唱歌曲都已跳过' : !song ? state.playing ? '准备好后自动接唱' : '请先点歌' : song.status !== 'completed' ? statusText(song) : startingVideo ? '加载画面…' : loading ? '加载音轨…' : '');
+  const status = loadError || (playback.behind ? '正在同步歌单…' : needsSound ? '请在这里启用声音' : skipped ? '待唱歌曲都已跳过' : !song ? state.playing ? '准备好后自动接唱' : '请先点歌' : song.status !== 'completed' ? statusText(song) : startingVideo ? '加载画面…' : preparing ? '加载音轨…' : '');
   if ($('screen-status').textContent !== status) $('screen-status').textContent = status;
   $('screen-status').toggleAttribute('hidden', !status || song?.status === 'running');
-  $('screen-start').toggleAttribute('hidden', !needsSound && !skipped && (song?.status !== 'completed' || loading || startingVideo || playback.behind));
+  $('screen-start').toggleAttribute('hidden', !needsSound && !skipped && (song?.status !== 'completed' || preparing || startingVideo || playback.behind));
   const label = needsSound ? '启用声音 ' : skipped ? '唱已跳过的歌 ' : loadError ? '重试加载 ' : state.position > 0 ? '继续唱 ' : '开始唱 ';
   if ($('screen-start').firstChild.textContent !== label) $('screen-start').firstChild.textContent = label;
   const retry = preparationRetry(song);
@@ -1006,16 +1025,16 @@ function createPlayer() {
     if (played !== playback.playedAt || Date.now() - lastPlaybackSave > 1000) savePlayback();
     updateTime(position);
     display.report();
-  }, id => localCommand('next', {entry_id:id}));
+  }, id => { if (run && playback.live) localCommand('next', {entry_id:id}); });
   media.onBuffering = (position, startedAt) => {
     if (run && startedAt === state.started_at)
       localCommand('buffering', {entry_id:media.entry.id, position, playback_started_at:startedAt});
   };
   media.onError = error => {
     if (!run || !tabs.owns()) return;
-    loadError = error.message || '播放失败，请重试';
-    toast(loadError);
-    localCommand('load_error', {entry_id:media.entry.id});
+    const message = error.message || '播放失败，请重试';
+    toast(message);
+    localCommand('load_error', {entry_id:media.entry.id, message});
   };
   media.onSoundChange = () => {
     if (!tabs.owns()) return;
@@ -1042,7 +1061,7 @@ function syncPlayback() {
     loading = false;
     if (player.entry && !player.matches(song)) player.clear();
     else if (player.entry && (!player.abort.signal.aborted || player.frame))
-      player.suspend(!state.playing && !loadError ? $('paused-frame') : null, state.position);
+      player.suspend(!state.playing && !state.load_error ? $('paused-frame') : null, state.position);
     return;
   }
   if (run && player.matches(song)) return;
@@ -1069,6 +1088,7 @@ function syncPlayback() {
 function receiveRoom(room, first) {
   clockOffset = room.server_time - Date.now()/1000;
   if (tabs) {
+    if (first || state.playback_protocol !== room.playback_protocol) renderRemoteToggle();
     readTabPlayback();
     if (first) {
       tabs.listen(releasePlayback);
@@ -1094,7 +1114,7 @@ function refreshPlayback(save = false) {
     }
   }
   state = playback.reconcile(events.room, clockOffset, owner);
-  if (previous !== state.current_id) { loadError = ''; run = null; }
+  if (previous !== state.current_id) run = null;
   if (owner) {
     if ((save || previous !== state.current_id) && !savePlayback()) return null;
     syncPlayback();
@@ -1104,6 +1124,7 @@ function refreshPlayback(save = false) {
     connectEvents();
     if (owner) {
       if (!wasReady && state.playing && current()?.status === 'completed') switchView('player');
+      if (!playback.canRecord) renderConnection();
       syncFinished();
       display.report();
     }
@@ -1246,7 +1267,7 @@ $('library-view').addEventListener('click', async event => {
   if (button.hasAttribute('data-preview-song')) previewVideo({...song, provider:'local'});
   else changeSearchMode('youtube', `${song.artist} ${song.title}`.trim());
 });
-bindAimedButton($('queue-list'), async (event, target) => {
+bindAimedButton($('queue-list'), async (event, target, pressedId) => {
   const button = event.target.closest('[data-action]');
   if (!button || button.disabled) return;
   const id = button.closest('[data-entry]').dataset.entry;
@@ -1257,10 +1278,12 @@ bindAimedButton($('queue-list'), async (event, target) => {
     const order = queueOrder(id);
     if (order && await roomCommand('reorder', {order, revision:state.revision})) showQueuedSong(id);
   } else if (action === 'remove') {
-    if (id === state.current_id || id === target?.entry_id) await command(action, {entry_id:id, target});
-    else await roomCommand(action, {entry_id:id});
+    if (id !== pressedId || target !== (remote?.managing || aim())) return;
+    if (remote && !remote.managing) await remoteCommand('remove', {remove_id:id, target});
+    else if (!remote && id === state.current_id) await command('remove', {entry_id:id, target});
+    else await roomCommand('remove', {entry_id:id});
   }
-}, aim);
+}, () => remote?.managing || aim(), event => event.target.closest('[data-entry]')?.dataset.entry);
 for (const button of document.querySelectorAll('[data-queue-tab]')) {
   button.onclick = () => { queueTab = button.dataset.queueTab; renderQueue(); navigation.save(); };
   button.onkeydown = event => {
@@ -1294,14 +1317,12 @@ $('history-list').onclick = async event => {
 };
 // A remote press keeps the display, tab and song it began on.
 bindAimedButton($('play-toggle'), (event, target, action) => command(action, {target}), aim, playAction);
-const stepPitch = pitchSteps({shown:() => state.pitch_semitones || 0,
-  send:(pitch_semitones, target) => {
+for (const [id, step] of [['pitch-down', -1], ['pitch-up', 1]])
+  bindAimedButton($(id), (event, target, pitch_semitones) => {
     if (pitch_semitones && player?.pitchError) return toast(player.pitchError.message);
     return command('pitch', {pitch_semitones, target});
-  }});
-for (const [id, step] of [['pitch-down', -1], ['pitch-up', 1]])
-  bindAimedButton($(id), (event, target) => stepPitch(step, target), aim);
-if (!remote) $('screen-start').onclick = () => command('play');
+  }, () => aim('pitch'), () => stepPitch(state, step));
+if (!remote) bindAimedButton($('screen-start'), (event, target) => command('play', {target}), aim);
 $('screen-retry').onclick = () => retryPreparation(state.current_id);
 const preparationRequests = new Set();
 async function retryPreparation(id) {
@@ -1330,11 +1351,10 @@ bindSongButton($('transport-restart'), current, (song, target) => command('resta
 bindSongButton($('skip-intro'), current, (song, target) => {
   if (remote) return command('skip_intro', {entry_id:song.id, target});
   const position = introSkipTarget();
-  if (position !== null) command('seek', {entry_id:song.id, position});
+  if (position !== null) command('seek', {entry_id:song.id, position, target});
 }, aim);
-bindAimedButton($('lead-toggle'), (event, target) => command('toggle_lead', {target}), aim);
-for (const [id, step] of [['lead-down', -5], ['lead-up', 5]])
-  bindAimedButton($(id), (event, target) => command('lead', {level:(Math.round(state.levels.lead_vocals * 100) + step) / 100, target}), aim);
+for (const [id, step] of [['lead-toggle', 0], ['lead-down', -5], ['lead-up', 5]])
+  bindAimedButton($(id), (event, target, level) => command('lead', {level, target}), () => aim('lead'), () => leadLevel(state, step));
 $('storage-form').onsubmit = async event => {
   event.preventDefault();
   $('storage-save').disabled = true;
@@ -1395,14 +1415,15 @@ window.addEventListener('scroll', () => { clearTimeout(scrollSave); scrollSave =
 function setConnected(online) {
   if (connected === online) return;
   connected = online; renderConnection();
+  if (tabs) renderRemoteToggle();
   if (online && tabs) retryFinished();
-  if (!online) remote?.receive(null);
+  if (!online) { remote?.receive(null); display?.cancelClaims(); }
 }
 const events = new RoomEvents(receiveRoom, setConnected, undefined, undefined, remote ? {query:() => ({watch:'1'}), events:{remote:value => remote.receive(value)}} :
   {query:displayRole, events:{remote_command:value => display.receive(value),
     // Asked to register: only if this tab still owns playback. Another tab of
     // this browser may have taken the display over, and must keep it.
-    remote_ready:() => display.resync(), remote_register:() => { displayRole(); display.register(); }}});
+    remote_ready:value => display.resync(value), remote_register:() => { displayRole(); display.register(); }}});
 const displayKey = 'karaokeRemoteDisplay';
 function displaySettings() {
   let saved;
@@ -1431,9 +1452,9 @@ function displayName() {
 // Only the tab that owns playback is a display, and only after opting in.
 function displayRole() {
   const settings = displaySettings();
-  if (!events.room || !settings.enabled || !tabs.storage || !tabs.owns()) { display.stop(); return {}; }
+  if (events.room?.playback_protocol !== 1 || !settings.enabled || !tabs.storage || !tabs.owns()) { display.stop(); return {}; }
   display.key = settings.key;
-  display.start(tabs.record.session);
+  display.start(tabs.record.session, events.instance);
   return display.role();
 }
 function connectEvents(force = false) {
@@ -1460,7 +1481,7 @@ function savePlayback() {
   return true;
 }
 function stopAudio() {
-  run = null; loading = false; loadError = '';
+  run = null; loading = false;
   player.clear();
   if (previewSong) {
     cachedPreview?.sync(false, false);
@@ -1531,6 +1552,7 @@ function resumePage() {
     // Visibility alone did not release playback. Refresh the stream while
     // keeping any live performance, even if someone removed its queue entry.
     readTabPlayback();
+    display.cancelClaims();
     events.close();
     refreshPlayback();
   } else {
@@ -1543,23 +1565,30 @@ document.addEventListener('visibilitychange', () => {
   else if (remote) events.suspend();
 });
 window.addEventListener('pageshow', event => { if (event.persisted) resumePage(); });
-const display = remote ? null : new RemoteDisplay('', (path, body) => request(path, body, 10000), {
+const display = remote ? null : new RemoteDisplay('', (path, body, timeout = 5000, signal) => request(path, body, timeout, signal), {
+  owns:() => tabs.owns(display.tab),
+  nextGeneration() {
+    const settings = displaySettings(), generation = (settings.generation || 0) + 1;
+    saveDisplaySettings({...settings, generation});
+    return generation;
+  },
   state() {
     const song = current(), started_at = player.outputStart(song, state.started_at);
     return {playing:state.playing, phase:displayPhase(started_at), entry_id:song?.id || null, job_id:song?.job_id || null,
       position:state.position, started_at, selection:playback.selection,
-      lead:state.levels.lead_vocals, lead_restore:playback.leadRestore, pitch:state.pitch_semitones || 0,
-      intro_start:player.ready && player.matches(song) ? player.introSkipTarget(0) : null, all_skipped:playback.allSkipped};
+      lead:state.levels.lead_vocals, lead_restore:state.lead_restore, pitch:state.pitch_semitones || 0,
+      intro_start:player.ready && player.matches(song) ? player.introSkipTarget(0) : null,
+      queue_pending:playback.pendingFinishes.length > 0, all_skipped:playback.allSkipped};
   },
   locked:soundLocked,
   pitchUnavailable:() => Boolean(player.pitchError),
   name:displayName,
+  changed:renderRemoteToggle,
   // The same URL, but the stream must reopen to carry the new cookie.
   reconnect:() => connectEvents(true),
   stuck:reason => { renderRemoteToggle(); if (reason) toast(`遥控没连上：${reason}`); },
-  // A running context needs no gesture, e.g. to retry after a failed load.
-  prepare:() => player.unlock(),
   run:(action, extra) => {
+    if (action === 'play' && !player.unlocked) enableSound();
     if (action !== 'skip_intro') return localCommand(action, extra);
     // Judge the intro by where this display is now, not where the remote saw it.
     const position = introSkipTarget();

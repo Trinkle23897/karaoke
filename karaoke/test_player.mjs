@@ -1,6 +1,6 @@
 import test, {beforeEach} from 'node:test';
 import assert from 'node:assert/strict';
-import {Player, bindAimedButton, bindSeek, bindSongButton, pitchSteps} from './web/player.js';
+import {Player, bindAimedButton, bindSeek, bindSongButton, stepPitch, leadLevel} from './web/player.js';
 import {RemoteControl, RemoteDisplay} from './web/remote.js';
 import {isStaleRoomSnapshot, applyRoomPatch, LocalPlayback, PlaybackTabs, RoomEvents, queueToTop, queueTopCandidates, preparationRetry, request} from './web/room-state.js';
 
@@ -158,6 +158,38 @@ test('simultaneous handoff waits for the final position and gives only one tab t
   assert.deepEqual(a.read().playback,final);
   assert.equal(first.write({position:80}),false);
   assert.equal(first.owns(original),false);
+});
+
+test('denied storage leaves no shared grant and the isolated page starts silently', async () => {
+  const tab=browserTabs(), first=tab('first'), second=tab('second');
+  first.storage={getItem:()=>null,setItem(){throw new Error('disabled');}};
+  assert.equal(await first.acquire(true),true);
+  assert.equal(first.storage,null);
+  assert.equal(first.record.playback.playing,false);
+  assert.equal(await second.acquire(true),true);
+  const saved=second.record;
+  second.storage.setItem=()=>{throw new Error('full');};
+  assert.equal(second.write({playing:true}),false);
+  assert.deepEqual(second.read(),saved);
+});
+
+test('a grant still being committed cannot play or overwrite the final position on pagehide', async () => {
+  const tab=browserTabs(), first=tab('first'), second=tab('second');
+  await first.acquire(); first.suspend({position:52});
+  const grant=second.grant;
+  let commit;
+  second.grant=claim => {
+    const granted=grant(claim);
+    return new Promise(resolve=>{ commit=()=>resolve(granted); });
+  };
+  const waiting=second.acquire();
+  await settled();
+  assert.equal(second.owns(),false);
+  second.suspend({position:18});
+  commit();
+  assert.equal(await waiting,false);
+  assert.equal(first.read().owner,null);
+  assert.equal(first.read().playback.position,52);
 });
 
 test('leaving while a claim is waiting cancels it, and an unanswered request cannot claim by timeout alone', async t => {
@@ -591,7 +623,7 @@ test('an older queue and a follower cannot infer an end, even after taking over 
     const peer=new LocalPlayback(owner.save());
     for (const room of rooms) peer.reconcile(room,0,false);
     assert.equal(peer.entry.id,'b');
-    peer.command('toggle_lead',{},older.entries);
+    peer.command('lead',{level:leadLevel(peer.state)},older.entries);
     peer.reconcile(older); peer.reconcile(newer);
     assert.equal(peer.entry.id,'b');
     assert.deepEqual(peer.pendingFinishes,[]);
@@ -619,9 +651,23 @@ test('restoring an ambiguous old finish asks before deleting, and a missing row 
     await local.flushFinishes(send,()=>{});
     assert.deepEqual(sent,[]);
     local.confirmLegacy(queued ? [entry] : [], target=>{ assert.equal(target.id,entry.id); return false; });
+    local.reconcile({entries:queued ? [entry] : [], playback_protocol:1});
     await local.flushFinishes(send,()=>{});
     assert.deepEqual(sent,queued ? [] : ['record_played']);
   }
+});
+
+test('a server without history-only writes gets no substitute finish or blocked removals', async () => {
+  const history={action:'record_played',entry_id:'sung',playback_started_at:123}, remove={action:'remove',entry_id:'other'};
+  const local=new LocalPlayback({pending_finishes:[history,remove]});
+  const sent=[], flush=()=>local.flushFinishes(async operation=>sent.push(operation),()=>{});
+  local.reconcile({entries:[]});
+  await flush();
+  assert.deepEqual(sent,[remove]);
+  assert.deepEqual(local.save().pending_finishes,[history]);
+  local.reconcile({entries:[],playback_protocol:1});
+  await flush();
+  assert.deepEqual(sent,[remove,history]);
 });
 
 test('a delayed manifest failure reaches the latest waiter and can be retried once', async t => {
@@ -873,13 +919,15 @@ test('a failed start stays on the selected song for retry across a handoff', () 
   const room={entries:[{id:'preparing',status:'queued'},{...song,status:'completed'}]};
   const local=new LocalPlayback({playing:true});
   local.reconcile(room);
-  local.command('load_error',{entry_id:song.id},room.entries);
+  local.command('load_error',{entry_id:song.id,message:'音轨加载失败'},room.entries);
   const peer=new LocalPlayback(local.save());
   peer.command('pitch',{pitch_semitones:1},room.entries);
   const view=peer.reconcile(room);
   assert.equal(view.current_id,song.id);
   assert.equal(view.playing,false);
+  assert.equal(view.load_error,'音轨加载失败');
   peer.command('play',{},room.entries);
+  assert.equal(peer.state.load_error,'');
   assert.equal(peer.reconcile(room).current_id,song.id);
   assert.equal(peer.state.pitch_semitones,1);
 });
@@ -973,14 +1021,14 @@ for (const playing of [false,true]) {
       await p.apply(local.reconcile({entries}),0);
       for (const muted of [false,true]) {
         local.command('seek',{position:8},entries);
-        if (muted) local.command('toggle_lead',{},entries);
+        if (muted) local.command('lead',{level:leadLevel(local.state)},entries);
         local.command('restart',{entry_id:entries[0].id},entries);
         await p.apply(local.reconcile({entries}),0);
         assert.equal(local.state.position,0); assert.equal(local.state.started_at,null);
         assert.equal(local.state.playing,playing); assert.equal(p.anchor,null);
         assert.equal(local.state.pitch_semitones,3); assert.equal(p.pitch,3);
         assert.deepEqual(p.gains.map(g=>g.gain.value),[1,1,muted ? 0 : .35]);
-        assert.equal(local.leadRestore,.35);
+        assert.equal(local.state.lead_restore,.35);
         await p.load(local.entry,0);
         if (playing) local.command('ready',{},entries);
         await p.apply(local.reconcile({entries}),0);
@@ -990,7 +1038,7 @@ for (const playing of [false,true]) {
         restored.reconcile({entries});
         assert.equal(restored.state.pitch_semitones,3);
         assert.equal(restored.state.levels.lead_vocals,muted ? 0 : .35);
-        assert.equal(restored.leadRestore,.35);
+        assert.equal(restored.state.lead_restore,.35);
       }
     } finally {p.dispose();}
   });
@@ -1016,24 +1064,24 @@ test('lead percentage preserves the mix and playback through adjustment, refresh
     local.command('lead',{level},entries);
     assert.equal(local.state.levels.lead_vocals,expected);
   }
-  local.command('toggle_lead',{},entries); await p.apply(local.reconcile({entries}),0);
+  local.command('lead',{level:leadLevel(local.state)},entries); await p.apply(local.reconcile({entries}),0);
   assert.equal(local.state.levels.lead_vocals,0);
   assert.deepEqual(p.gains.map(g=>g.gain.value),[1,1,0]);
   assert.deepEqual(p.sources,sources); // Muting never reloads or restarts the song.
   const restored=new LocalPlayback(JSON.parse(JSON.stringify(local.save())));
-  restored.command('toggle_lead',{},entries);
+  restored.command('lead',{level:leadLevel(restored.state)},entries);
   assert.equal(restored.state.levels.lead_vocals,.35);
   assert.equal(local.state.levels.lead_vocals,0);
   local.command('next',{entry_id:'one'},[...entries,{...song,id:'two',status:'completed'}]);
-  local.command('toggle_lead',{},entries);
+  local.command('lead',{level:leadLevel(local.state)},entries);
   assert.equal(local.state.levels.lead_vocals,.35); // Song changes retain the restore level.
   local.command('lead',{level:0},entries); local.command('lead',{level:.05},entries);
-  local.command('toggle_lead',{},entries); local.command('toggle_lead',{},entries);
+  local.command('lead',{level:leadLevel(local.state)},entries); local.command('lead',{level:leadLevel(local.state)},entries);
   assert.equal(local.state.levels.lead_vocals,.05); // +/- replaces the remembered nonzero level.
   local.command('lead',{level:.35},entries);
   assert.deepEqual(local.state.levels,{instrumental:1,backing_vocals:1,lead_vocals:.35});
   assert.equal(new LocalPlayback(local.save()).state.levels.lead_vocals,.35);
-  const initial=new LocalPlayback(); initial.command('toggle_lead',{},[]);
+  const initial=new LocalPlayback(); initial.command('lead',{level:leadLevel(initial.state)},[]);
   assert.equal(initial.state.levels.lead_vocals,1); // No previous nonzero setting yet.
   p.clear();
 });
@@ -2245,24 +2293,33 @@ for (const outcome of ['recovers', 'stays stuck', 'cancelled']) {
 function remoteDisplay({post = async () => {}} = {}) {
   const ran=[], sent=[], left=[], live={entry:'a', locked:false, noPitch:false, position:0, started_at:null, server:100};
   let opened=0;
+  const ids=new Map(), inbox=[];
   const display=new RemoteDisplay('secret-key', async (path,body) => {
     if (path.endsWith('/leave')) { left.push(body); return {left:true}; }
+    if (path.endsWith('/claim')) return inbox.splice(0);
     sent.push({path,...body}); return post(body);
   }, {
-    state:() => ({phase:'playing',entry_id:live.entry,selection:1,position:live.position,started_at:live.started_at}), locked:() => live.locked,
-    pitchUnavailable:() => live.noPitch,
-    run:async action => { ran.push(action); if (action==='next') live.entry='b'; return true; },
-  }, () => live.server - Date.now()/1000, () => `o${++opened}`);
-  display.start('tab'); display.resync(); // The event stream registered this session.
-  const receive=(command_id,action,extra={}) => display.receive({command_id,session:display.session,action,entry_id:'a',selection:1,expires_at:105,...extra});
-  const results=() => Object.fromEntries(sent.flatMap(body=>body.results).map(item=>[item.command_id,item.status]));
+    nextGeneration:()=>++opened, owns:()=>true,
+    state:() => ({phase:'playing',entry_id:live.entry,selection:1,position:live.position,started_at:live.started_at}),
+    locked:() => live.locked, pitchUnavailable:() => live.noPitch,
+    run:action => { ran.push(action); if (action==='next') live.entry='b'; return true; },
+  }, () => live.server - Date.now()/1000);
+  display.start('tab'); display.resync();
+  const receive=(command_id,action,extra={}) => {
+    if (!ids.has(command_id)) ids.set(command_id,ids.size+1);
+    const item={command_id,session:display.session,order:ids.get(command_id),action,entry_id:'a',
+      selection:1,revision:0,remaining_ms:5000,...extra};
+    inbox.push(item);
+    return display.receive({session:item.session,through:ids.size});
+  };
+  const results=() => Object.fromEntries(sent.flatMap(body=>body.results || []).map(item=>[item.command_id,item.status]));
   return {display,ran,sent,left,live,receive,results};
 }
 test('a display runs each remote command once, for the right song, in time, and only for its own session', async () => {
   const {display,ran,live,receive,results}=remoteDisplay();
   await Promise.all([receive('n1','next'), receive('n2','next'), receive('n1','next')]);
   assert.deepEqual(ran,['next']); // A double tap must not skip two songs.
-  await receive('late','pause',{entry_id:'b',expires_at:99});
+  await receive('late','pause',{entry_id:'b',remaining_ms:0});
   await receive('old-tab','pause',{entry_id:'b',session:'other'});
   await receive('pitch-old','pitch',{pitch_semitones:2});
   live.noPitch=true; await receive('pitch','pitch',{entry_id:'b',pitch_semitones:2});
@@ -2278,18 +2335,51 @@ test('a display runs each remote command once, for the right song, in time, and 
   assert.deepEqual(ran,['next','lead','lead']);
 });
 
-test('a display judges a command again once its sound is ready, so a slow start cannot reach the next song', async () => {
+test('a delayed claim cannot override a newer local action in the same group', async () => {
   const {display,ran,live,receive,results}=remoteDisplay();
-  let ready; display.host.prepare=() => new Promise(done => { ready=done; });
-  const moved=receive('moved','seek',{position:2});
-  await settled(); live.entry='b'; ready(); await moved; // The song ended while sound started.
-  const late=receive('late','play',{entry_id:'b'});
-  await settled(); live.server=106; ready(); await late; // The deadline passed meanwhile.
-  live.server=100; await settled();
-  assert.deepEqual(results(),{moved:'stale',late:'expired'});
-  const off=receive('off','restart',{entry_id:'b'});
-  await settled(); display.stop(); ready(); await off; // Remote control was turned off meanwhile.
-  assert.deepEqual(ran,[]);
+  const seek=receive('seek','seek',{position:18});
+  display.local('seek'); await seek;
+  const play=receive('play','play',{revision:1});
+  display.local('pause'); await play;
+  const later=receive('later','seek',{position:52,revision:2});
+  display.local('lead'); live.server+=3600; await later;
+  const other=receive('other','restart',{revision:2});
+  live.entry='b'; await other; await settled();
+  assert.deepEqual(ran,['seek']);
+  assert.deepEqual(results(),{seek:'stale',play:'stale',later:'applied',other:'stale'});
+});
+
+test('claim time consumes the remaining lifetime even if a room timestamp is also delayed', async t => {
+  const {display,live,receive,results,ran}=remoteDisplay();
+  let elapsed=0;
+  t.mock.method(performance,'now',()=>elapsed);
+  t.mock.method(Date,'now',()=>3600000+elapsed);
+  const late=receive('late','next');
+  elapsed+=5500; live.server-=3600;
+  await late; await receive('pause','pause'); await settled();
+  assert.deepEqual(ran,['pause']);
+  assert.deepEqual(results(),{late:'expired',pause:'applied'});
+  display.stop();
+});
+
+test('a claim cannot hold up pause after timeout, wake or a new session', async () => {
+  const {display,ran,receive,results}=remoteDisplay();
+  const send=display.send, blocked=[];
+  display.send=async (...args)=>{
+    const response=await send(...args);
+    if (args[0].endsWith('/claim')) await new Promise(resolve=>blocked.push(resolve));
+    return response;
+  };
+  const seek=receive('old','seek',{position:18}); await settled();
+  display.stop(); display.start('tab'); display.resync();
+  const woke=receive('woke','restart'); await settled(); display.cancelClaims();
+  const timedOut=receive('delayed','next'); await settled(); display.claiming.abort();
+  const press=receive('pause','pause'); await settled();
+  blocked.pop()(); await press;
+  for (const release of blocked) release();
+  await Promise.all([seek,woke,timedOut]); await settled();
+  assert.deepEqual(ran,['pause']);
+  assert.deepEqual(results(),{pause:'applied'});
 });
 
 test('a display without sound permission refuses to start but still pauses, removes and adjusts levels', async () => {
@@ -2337,7 +2427,7 @@ test('a display reports only changes, one request at a time, and recovers a drop
 function remoteControl(options={}) {
   const sent=[], room={entries:[{id:'a',job_id:'ja',title:'A',status:'completed',duration:100}],library:[{id:'L',job_id:'jb',title:'B',status:'completed',duration:50}]};
   const tv=(state={},extra={}) => ({id:'tv',name:'Mac',session:'s1',results:[],...extra,
-    state:{playing:true,phase:'playing',entry_id:'a',selection:1,job_id:'ja',position:10,started_at:null,lead:0,lead_restore:.6,pitch:0,intro_start:null,...state}});
+    state:{playing:true,phase:'playing',entry_id:'a',selection:1,revisions:{transport:0,pitch:0,lead:0},job_id:'ja',position:10,started_at:null,lead:0,lead_restore:.6,pitch:0,intro_start:null,...state}});
   let ids=0;
   const control=new RemoteControl({send:async (path,body) => { sent.push({path,...body}); }, changed:() => control.reconcile(room), newId:() => `c${++ids}`, ...options});
   const receive=(...displays) => control.receive({displays});
@@ -2387,7 +2477,7 @@ test('a remote keeps its chosen display and never switches to another one by its
   receive(tv({},{id:'one'}),tv({},{id:'two'}));
   assert.equal(control.phase,'choose'); assert.equal(await control.command('pause'),'offline');
   control.select('two'); receive(tv({},{id:'one'}));
-  assert.equal(control.phase,'offline'); assert.equal(control.entry,null);
+  assert.equal(control.phase,'offline'); assert.equal(control.entry.id,'a');
   assert.equal(await control.command('next'),'offline'); assert.deepEqual(sent,[]);
   receive(tv({},{id:'one'}),tv({},{id:'two'})); assert.equal(control.phase,'playing'); assert.deepEqual(chosen,['two']);
 });
@@ -2396,9 +2486,9 @@ test('a remote sends absolute values, shows them while waiting, and restores rea
   t.mock.timers.enable({apis:['setTimeout']});
   const {control,receive,tv,sent}=remoteControl();
   receive(tv());
-  const lead=control.command('toggle_lead');
+  const lead=control.command('lead',{level:leadLevel(control.state)});
   assert.equal(control.state.levels.lead_vocals,.6); await settled();
-  assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',selection:1,action:'lead',entry_id:'a',level:.6});
+  assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',selection:1,revision:0,action:'lead',entry_id:'a',level:.6});
   receive(tv({lead:.6},{results:[{command_id:'c1',status:'applied'}]}));
   assert.equal(await lead,'applied'); assert.equal(control.state.levels.lead_vocals,.6);
   const seek=control.command('seek',{position:90}); assert.equal(control.position(),90);
@@ -2458,7 +2548,7 @@ test('two play button taps reverse each other even while the first display repor
     const {control,receive,tv,sent}=remoteControl(), button={};
     const start={phase:playing?'playing':'paused',playing,position:37};
     receive(tv(start));
-    bindAimedButton(button,(_, target) => control.command(control.toggleAction(),{target}),() => control.target());
+    bindAimedButton(button,(_, target, action) => control.command(action,{target}),() => control.target(),() => control.toggleAction());
     button.onpointerdown(); button.onclick({detail:1});
     t.mock.timers.tick(200);
     assert.equal(control.position(),37);
@@ -2472,6 +2562,36 @@ test('two play button taps reverse each other even while the first display repor
     assert.equal(control.state.playing,playing);
     assert.equal(control.position(),37.4);
   }
+});
+
+test('releasing a held pause cannot resume the display after another phone paused it', async () => {
+  const {control,receive,tv,sent}=remoteControl(), button={};
+  receive(tv());
+  bindAimedButton(button,(_,target,action) => control.command(action,{target}),
+    () => control.target(),() => control.toggleAction());
+  button.onpointerdown();
+  receive(tv({phase:'paused',playing:false}));
+  button.onclick({detail:1});
+  await settled();
+  assert.deepEqual(sent.map(c=>c.action),['pause']);
+  receive(tv({phase:'paused',playing:false},{results:[{command_id:'c1',status:'applied'}]}));
+});
+
+test('local transport changes retract an obsolete seek but keep a pending lead adjustment', async () => {
+  const {control,receive,tv,sent}=remoteControl();
+  receive(tv());
+  const old=control.target();
+  const seek=control.command('seek',{position:18}), lead=control.command('lead',{level:.4});
+  const state={position:52,revisions:{transport:1,pitch:0,lead:0}};
+  receive(tv(state));
+  assert.equal(control.position(),52);
+  assert.equal(control.state.levels.lead_vocals,.4);
+  assert.equal(await control.command('remove',{target:old,remove_id:'b'}),'stale');
+  assert.equal(await seek,'stale');
+  await settled();
+  assert.deepEqual(sent.map(c=>c.action),['lead']);
+  receive(tv({...state,lead:.4},{results:[{command_id:'c2',status:'applied'}]}));
+  assert.equal(await lead,'applied');
 });
 
 test('a missing earlier result cannot override a later display report or count as success', async t => {
@@ -2532,21 +2652,19 @@ test('returning to a song never revives old gestures or queued commands, but a s
 
 test('a command already on its way cannot affect a new selection of the same song', async () => {
   const {control,receive,room,tv,sent}=remoteControl();
-  const {display,ran,results}=remoteDisplay();
+  const {display,ran,results,receive:deliver}=remoteDisplay();
   const local=new LocalPlayback();
   local.reconcile(room);
   display.host.state=() => ({entry_id:local.entry?.id,selection:local.selection});
   const report=() => receive(tv(display.host.state(),{session:display.session}));
   report();
   const held=control.target(), answer=control.command('seek',{position:90}); await settled();
-  let ready;
-  display.host.prepare=() => new Promise(resolve => { ready=resolve; });
-  const running=display.receive({...sent[0],expires_at:105}); await settled();
+  const running=deliver(sent[0].command_id,'seek',sent[0]);
   local.reconcile({entries:[]}); local.reconcile(room);
   report(); // No report of the intervening empty queue reached the phone.
   assert.equal(control.position(),10);
   assert.equal(await control.command('pause',{target:held}),'stale');
-  ready(); await running; await settled();
+  await running; await settled();
   assert.deepEqual(ran,[]);
   assert.equal(results().c1,'stale');
   receive(tv(display.host.state(),{session:display.session,results:[{command_id:'c1',status:results().c1}]}));
@@ -2568,11 +2686,10 @@ test('only the addressed display session can acknowledge an operation', async ()
 test('remote pitch taps step from what is shown and keep their place before a later press', async t => {
   t.mock.timers.enable({apis:['setTimeout']});
   const {control,receive,tv,sent}=remoteControl();
-  const step=pitchSteps({shown:() => control.state.pitch_semitones,
-    send:(pitch_semitones,target) => control.command('pitch',{pitch_semitones,target})});
   const up={}, down={};
-  bindAimedButton(up,(event,target) => step(1,target),() => control.target());
-  bindAimedButton(down,(event,target) => step(-1,target),() => control.target());
+  for (const [button,step] of [[up,1],[down,-1]])
+    bindAimedButton(button,(_,target,pitch_semitones) => control.command('pitch',{pitch_semitones,target}),
+      () => control.target('pitch'),() => stepPitch(control.state,step));
   const tap=button => { button.onpointerdown(); button.onclick({detail:1}); };
   const sends=() => sent.splice(0).map(body => body.pitch_semitones ?? body.action);
   receive(tv());
@@ -2596,8 +2713,7 @@ test('remote pitch taps step from what is shown and keep their place before a la
 
 test('adjustments leave a failed player alone and can return to the original key without a pitch processor', async () => {
   const {display,live,receive,ran,results}=remoteDisplay();
-  let enabled=false;
-  display.host.prepare=()=>{enabled=true;};
+  display.host.prepare=()=>assert.fail('commands must never wait for media');
   await receive('level','lead',{level:.5});
   await receive('preset','pitch',{pitch_semitones:3});
   live.noPitch=true;
@@ -2606,9 +2722,8 @@ test('adjustments leave a failed player alone and can return to the original key
   await settled();
   assert.deepEqual(ran,['lead','pitch','pitch']);
   assert.deepEqual(results(),{level:'applied',preset:'applied',shift:'unavailable',reset:'applied'});
-  assert.equal(enabled,false);
   await receive('retry','play');
-  assert.equal(enabled,true);
+  assert.equal(ran.at(-1),'play');
 });
 
 test('a remote command waiting its turn is dropped when its song or tab is gone by then', async t => {
@@ -2625,26 +2740,26 @@ test('a remote command waiting its turn is dropped when its song or tab is gone 
 test('a remote lead switch turned off and on brings back the level just set, before the display reports it', async () => {
   const {control,receive,tv,sent}=remoteControl();
   receive(tv({lead:1,lead_restore:1}));
-  void control.command('lead',{level:.95}); void control.command('toggle_lead'); void control.command('toggle_lead');
+  void control.command('lead',{level:.95}); void control.command('lead',{level:leadLevel(control.state)}); void control.command('lead',{level:leadLevel(control.state)});
   await settled();
   assert.deepEqual(sent.map(body => body.level),[.95,0,.95]);
   // A level set for another song is not remembered for this one.
   void control.command('lead',{level:.5}); receive(tv({entry_id:'L',job_id:'jb',lead:0,lead_restore:.8}));
-  void control.command('toggle_lead'); await settled();
+  void control.command('lead',{level:leadLevel(control.state)}); await settled();
   assert.equal(sent.at(-1).level,.8);
 });
 
 test('a remote skip of a song still preparing stays a skip when it becomes ready before the display acts', async () => {
   const entries=[{id:'first',job_id:'one',status:'queued'},{id:'second',job_id:'two',status:'completed'}];
   const local=new LocalPlayback(); local.reconcile({entries}); local.command('play',{},entries);
-  const display=new RemoteDisplay('secret-key', async () => {}, {state:() => ({entry_id:local.entry?.id,selection:local.selection}), locked:() => false,
-    pitchUnavailable:() => false, run:async (action,extra) => { local.command(action,extra,entries); return true; }}, () => 0, () => 'n');
-  display.start('s1');
+  const {display,receive:deliver}=remoteDisplay();
+  display.host.state=()=>({entry_id:local.entry?.id,selection:local.selection});
+  display.host.run=(action,extra)=>local.command(action,extra,entries);
   const {control,receive,tv,sent}=remoteControl();
-  receive(tv({entry_id:'first',selection:local.selection,job_id:'one',phase:'waiting'},{session:'s1:n'}));
+  receive(tv({entry_id:'first',selection:local.selection,job_id:'one',phase:'waiting'},{session:display.session}));
   void control.command('next',{entry_id:'first',waiting:true}); await settled();
   entries[0].status='completed'; // Preparation finished while the command was in flight.
-  await display.receive({...sent[0],expires_at:Infinity}); await settled();
+  await deliver(sent[0].command_id, 'next', sent[0]); await settled();
   assert.equal(local.entry.id,'second'); assert.deepEqual(local.pendingFinishes,[]); // Not recorded as sung.
 });
 
@@ -2656,7 +2771,7 @@ test('turning remote control off withdraws at once, and turning it on again igno
   assert.deepEqual(left,[{session:first}]); // The cookie names the display; the key stays home.
   display.start('tab');
   assert.notEqual(display.session,first);
-  await display.receive({command_id:'while-off',session:first,action:'pause',entry_id:'a',expires_at:105});
+  await display.receive({session:first,through:1});
   await receive('now','pause');
   assert.deepEqual(ran,['pause']);
 });
@@ -2671,7 +2786,7 @@ test('a display proves its key only in a registration body, then reopens its str
   const registrations=() => sent.filter(body=>body.path.endsWith('/register'));
   assert.equal(registrations().length,1); assert.equal(reconnects,0);
   fail=false; t.mock.timers.tick(2000); await settled(); // Retry after a failed registration.
-  assert.deepEqual(registrations().map(({path,...body})=>body),Array(2).fill({key:'secret-key',session:display.session,name:'Mac'}));
+  assert.deepEqual(registrations().map(({path,...body})=>body),Array(2).fill({key:'secret-key',session:display.session,name:'Mac',generation:display.generation,instance:display.instance}));
   assert.equal(reconnects,1);
   display.resync(); await settled(); // The reopened stream knows the display, and a report got through.
   display.register(); await settled(); // A restarted server forgot it: prove the key again at once.
@@ -2721,7 +2836,7 @@ test('a display the server forgot while its stream stayed open registers again a
   display.report(); await settled();
   assert.equal(sent.filter(body=>body.path.endsWith('/state')).length,reports); // Silent until the stream is back.
   forgotten=false; display.resync(); await settled();
-  assert.deepEqual(sent.at(-1).results,[{command_id:'kept',status:'applied'}]); // Nothing answered is lost.
+  assert.deepEqual(sent.at(-1).results,[]); // Old receipts cannot be attributed to the replacement session.
   // That report confirmed the session, so a later restart registers at once again.
   forgotten=true; await receive('later','pause'); await settled();
   assert.equal(registrations().length,2);
@@ -2742,7 +2857,7 @@ test('a failed request keeps its status whatever its body, so callers can tell a
   // The display stops for the plain refusal, as for one with a JSON reason.
   reply('Forbidden',403,'text/plain');
   const stuck=[];
-  const display=new RemoteDisplay('secret-key',(path,body) => request(path,body),{name:() => 'Mac',stuck:reason => stuck.push(reason)});
+  const display=new RemoteDisplay('secret-key',request,{name:() => 'Mac',owns:()=>true,nextGeneration:()=>1,stuck:reason => stuck.push(reason)});
   display.start('tab'); display.register(); await settled();
   assert.deepEqual(stuck,['请求没有成功，请检查输入后重试']);
 });
@@ -2768,6 +2883,7 @@ test('a display whose reports keep missing its cookie waits longer each time, th
   }
   t.mock.timers.tick(60000); await settled();
   assert.equal(registrations(),4); assert.equal(stuck.length,1); assert.match(display.stuck,/Cookie/);
+  display.report(); await settled(); // Playback ticks must not restart a refused registration.
   assert.equal(sent.filter(body=>body.path.endsWith('/state')).length,5); // One report per reconnection, no more.
 });
 
@@ -2776,17 +2892,16 @@ test('a late registration for an older opt-in never replaces the newer one', asy
   const {display,sent,left}=remoteDisplay({post:body => body.key ? new Promise(resolve => answers.push(resolve)) : undefined});
   let reconnects=0;
   display.host.name=() => 'Mac'; display.host.reconnect=() => reconnects++;
-  const first=display.session, registered=() => sent.filter(body=>body.path.endsWith('/register')).map(body=>body.session);
+  const registered=()=>sent.filter(body=>body.path.endsWith('/register')).map(body=>body.session);
   display.register(); await settled();
+  const first=display.session;
   display.stop(); display.start('tab'); display.register(); await settled();
-  // The leave and the new registration wait for the first answer.
-  assert.deepEqual(registered(),[first]); assert.deepEqual(left,[]);
-  answers.shift()(); await settled();
   assert.deepEqual(left,[{session:first}]);
   assert.deepEqual(registered(),[first,display.session]);
-  assert.equal(reconnects,0); // The old answer does not reopen the stream.
-  answers.shift()(); await settled();
+  answers.pop()(); await settled();
   assert.equal(reconnects,1);
+  answers.pop()(); await settled();
+  assert.equal(reconnects,1); // Late response cannot reopen the old stream.
   // A registration still waiting when remote control is turned off is never sent.
   display.stop(); display.start('tab'); const third=display.session;
   display.register(); display.stop(); await settled();
@@ -2795,7 +2910,7 @@ test('a late registration for an older opt-in never replaces the newer one', asy
 
 test('a display judges skipping the intro itself and reports when it has already passed', async () => {
   const {ran,live,receive,results,display}=remoteDisplay();
-  display.host.run=async action => { ran.push(action); return live.passed ? 'passed' : true; };
+  display.host.run=action => { ran.push(action); return live.passed ? 'passed' : true; };
   await receive('early','skip_intro');
   live.passed=true; await receive('late','skip_intro');
   live.locked=true; await receive('silent','skip_intro');
@@ -2808,7 +2923,7 @@ test('a queued remote step still aims at the display, tab and song it was presse
   const {control,receive,tv,sent}=remoteControl();
   receive(tv({},{id:'one'}),tv({},{id:'two'}));
   control.select('one');
-  const pressed=control.target();
+  const pressed=control.target('pitch');
   control.select('two');
   assert.equal(await control.command('pitch',{pitch_semitones:1,target:pressed}),'stale');
   control.select('one'); receive(tv({entry_id:'L',job_id:'jb'},{id:'one'}),tv({},{id:'two'}));
@@ -2828,7 +2943,7 @@ test('a remote pauses a display waiting for the next song, and sees when every s
   // The button shows pause while the display means to play on, so it pauses.
   assert.equal(control.toggleAction(),'pause');
   void control.command(control.toggleAction()); await settled();
-  assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',selection:1,action:'pause'});
+  assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',selection:1,revision:0,action:'pause'});
   receive(tv({phase:'paused',playing:false,entry_id:null,job_id:null,all_skipped:true},{results:[{command_id:'c1',status:'applied'}]}));
   assert.equal(control.toggleAction(),'play');
   // A display whose media failed to load still means to play, but its button retries.
@@ -2836,7 +2951,7 @@ test('a remote pauses a display waiting for the next song, and sees when every s
   assert.equal(control.state.playing,false); assert.equal(control.toggleAction(),'play');
   receive(tv({intro_start:18}));
   void control.command('skip_intro',{entry_id:'a'}); await settled();
-  assert.deepEqual(sent[1],{path:'/v1/remote/displays/tv/commands',command_id:'c2',session:'s1',selection:1,action:'skip_intro',entry_id:'a'});
+  assert.deepEqual(sent[1],{path:'/v1/remote/displays/tv/commands',command_id:'c2',session:'s1',selection:1,revision:0,action:'skip_intro',entry_id:'a'});
   assert.equal(control.position(),18);
   t.mock.timers.tick(3000);
 });

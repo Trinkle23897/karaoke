@@ -584,6 +584,31 @@ def test_record_played_can_only_archive_a_retired_entry(tmp_path):
             assert record(entry_id=ident)['revision'] == done['revision']
 
 
+def test_queue_writes_follow_the_database_across_restart_but_not_replacement(tmp_path):
+    room = create_app(tmp_path, version='test').state.room
+    job = ready_job(room.store)
+    initial = room.add(AddSong(job_id=job['id']))
+    with room.store.connect() as db:
+        db.execute("UPDATE room SET state=json_remove(state, '$.room_id') WHERE id=1")
+    migrated = create_app(tmp_path, version='test').state.room.snapshot()
+    assert migrated['entries'] == initial['entries'] and migrated['revision'] == initial['revision']
+    ident = migrated['room_id']
+    assert create_app(tmp_path, version='test').state.room.snapshot()['room_id'] == ident
+
+    app = create_app(tmp_path / 'other', version='test')
+    other = ready_job(app.state.store)
+    with TestClient(app) as client:
+        original = client.post('/v1/room/entries', json={'job_id': other['id']}).json()
+        assert original['room_id'] != ident
+        entry = original['entries'][0]
+        body = dict(action='finish', entry_id=entry['id'], room_id=ident, playback_started_at=time.time()-3)
+        assert client.post('/v1/room/commands', json=body).status_code == 409
+        assert client.post('/v1/room/entries', json={'job_id': other['id'], 'room_id': ident}).status_code == 409
+        assert client.get('/v1/room').json()['entries'] == [entry]
+        done = client.post('/v1/room/commands', json={**body, 'room_id': original['room_id']}).json()
+        assert not done['entries'] and done['history'][0]['id'] == entry['id']
+
+
 @pytest.mark.parametrize('status', ['queued', 'running', 'failed', 'audio_ready'])
 def test_unprepared_queue_entry_survives_finish_and_skip_until_explicit_removal(tmp_path, status):
     app = create_app(tmp_path, version='test')

@@ -37,6 +37,7 @@ class StemLevels(BaseModel):
 
 class RoomCommand(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    room_id: str | None = None
     action: Literal['play', 'pause', 'seek', 'next', 'select', 'remove', 'finish', 'record_played', 'reorder', 'mix', 'levels', 'pitch', 'ready', 'buffering', 'retry', 'reprepare']
     entry_id: str | None = None
     position: float = Field(default=0, ge=0, allow_inf_nan=False)
@@ -141,6 +142,7 @@ class RemoteSession(BaseModel):
 
 class AddSong(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    room_id: str | None = None
     url: str | None = Field(default=None, max_length=2048)
     job_id: str | None = None
     title: str | None = Field(default=None, max_length=200)
@@ -456,10 +458,15 @@ class Room:
             initial = dict(entries=[], history=[], current_id=None, playing=False, position=0,
                            started_at=None, mix='karaoke', revision=0)
             db.execute('INSERT OR IGNORE INTO room VALUES (1, ?)', (json.dumps(initial),))
+            # A service restart replaces the event stream, not the playlist.
+            db.execute("""UPDATE room SET state=json_set(state, '$.room_id', ?)
+                          WHERE id=1 AND json_extract(state, '$.room_id') IS NULL""", (str(uuid4()),))
 
-    def read(self):
+    def read(self, expected_id=None):
         with self.store.connect() as db:
             state = json.loads(db.execute('SELECT state FROM room WHERE id=1').fetchone()[0])
+        if expected_id is not None and expected_id != state['room_id']:
+            raise HTTPException(409, '歌单已更换，请重新操作')
         state.setdefault('levels', PRESETS.get(state['mix'], PRESETS['karaoke']).copy())
         state.setdefault('pitch_semitones', 0)
         state.setdefault('history', [])
@@ -690,7 +697,7 @@ class Room:
     def add(self, request):
         if bool(request.url) == bool(request.job_id):
             raise HTTPException(422, '请提供视频链接或已准备好的歌曲')
-        state = self.read()
+        state = self.read(request.room_id)
         if request.if_absent:
             if request.job_id:
                 requested = self.store.read(request.job_id)
@@ -738,7 +745,7 @@ class Room:
         return self.snapshot()
 
     def command(self, command):
-        state = self.read()
+        state = self.read(command.room_id)
         if command.revision is not None and command.revision != state['revision']:
             raise HTTPException(409, '歌单刚刚更新了，请再试一次')
         current = next((e for e in state['entries'] if e['id'] == state['current_id']), None)

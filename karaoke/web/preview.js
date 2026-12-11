@@ -31,6 +31,7 @@ export function mountPreview(container, song, acquireAudio, onError) {
   const pause = () => {
     generation++;
     if (playing) update(silent ? video.currentTime : player.position() ?? position);
+    if (position >= song.duration) update(0);
     playing = silent = false;
     player.suspend();
     renderButtons();
@@ -70,7 +71,12 @@ export function mountPreview(container, song, acquireAudio, onError) {
     if (playing) pause();
     start(false, unlocked);
   };
-  player.onBuffering = value => { pause(); update(value); if (owns()) start(false); };
+  player.onBuffering = value => {
+    pause();
+    if (value >= song.duration) return update(0);
+    update(value);
+    if (owns()) start(false);
+  };
   player.onError = error => { pause(); onError(error); };
   video.ontimeupdate = () => { if (silent) update(video.currentTime); };
   video.onended = () => { if (silent && video.ended) { pause(); update(0); } };
@@ -78,6 +84,7 @@ export function mountPreview(container, song, acquireAudio, onError) {
   listen.onclick = () => audition(singing);
   const dragging = bindSeek(seek, () => entry.id, () => update(position), value => {
     const resume = playing;
+    if (value >= song.duration) { pause(); update(0); return; }
     if (silent) { video.currentTime = value; update(value); return; }
     pause(); update(value);
     if (resume) audition(false);

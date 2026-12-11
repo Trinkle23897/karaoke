@@ -107,18 +107,17 @@ test('queue move availability preserves singing pins without constructing an ord
 
 const tabStorage = () => {
   const data = new Map();
-  return {getItem:key=>data.get(key), setItem:(key, value)=>data.set(key, value)};
+  return {getItem:key=>data.get(key), setItem:(key, value)=>data.set(key, value), removeItem:key=>data.delete(key)};
 };
 
 function browserTabs() {
-  const storage = tabStorage();
-  let last;
-  const grant = claim => {
-    const session = claim(last);
-    if (session) last = session;
-    return Boolean(session);
+  const storage = tabStorage(), grants = new Map();
+  const grant = (claim, key) => {
+    const session = claim(grants.get(key));
+    if (session != null) grants.set(key, session);
+    return session != null;
   };
-  return (id, tab) => new PlaybackTabs(storage,id,tab,grant);
+  return (id, tab, key) => new PlaybackTabs(storage,id,tab,{grant,key});
 }
 
 test('a restored page resumes its released session without undoing pause or taking audio from another tab', async () => {
@@ -173,12 +172,55 @@ test('denied storage leaves no shared grant and the isolated page starts silentl
   assert.deepEqual(second.read(),saved);
 });
 
+test('a failed handoff publishes no grant and can be retried without losing a pending removal', async () => {
+  const tab=browserTabs(), owner=tab('owner'), peer=tab('peer');
+  await owner.acquire();
+  const saved={position:8,pending_finishes:[{entry_id:'old',action:'remove'}]};
+  owner.suspend(saved);
+  const previous=owner.record.session, grant=peer.grant;
+  peer.grant=claim=>{
+    assert.ok(claim(previous));
+    throw new Error('transaction aborted');
+  };
+  await assert.rejects(peer.acquire(),/aborted/);
+  assert.equal(peer.owns(),false);
+  assert.equal(peer.read().session,previous);
+  peer.grant=grant;
+  const write=peer.storage.setItem;
+  peer.storage.setItem=()=>{throw new Error('full');};
+  await assert.rejects(peer.acquire());
+  assert.equal(peer.owns(),false);
+  peer.storage.setItem=write;
+  assert.equal(await peer.acquire(),true);
+  assert.deepEqual(peer.read().playback,saved);
+  peer.suspend(saved);
+  assert.equal(await owner.acquire(),true);
+});
+
+test('losing only the shared playback record requires explicit recovery and stops the old owner', async t => {
+  const tab=browserTabs(), first=tab('first'), next=tab('next');
+  await first.acquire();
+  first.write({playing:true,position:8});
+  first.storage.removeItem(first.key);
+  assert.equal(first.owns(),false);
+  assert.equal(await next.acquire(true),false);
+  const original=globalThis.window;
+  globalThis.window={confirm:()=>false};
+  t.after(()=>{globalThis.window=original;});
+  assert.equal(await next.acquire(),false);
+  assert.equal(next.owns(),false);
+  globalThis.window.confirm=()=>true;
+  assert.equal(await next.acquire(),true);
+  assert.equal(first.write({playing:true}),false);
+});
+
 test('a grant still being committed cannot play or overwrite the final position on pagehide', async () => {
   const tab=browserTabs(), first=tab('first'), second=tab('second');
   await first.acquire(); first.suspend({position:52});
   const grant=second.grant;
   let commit;
   second.grant=claim => {
+    second.grant=grant;
     const granted=grant(claim);
     return new Promise(resolve=>{ commit=()=>resolve(granted); });
   };
@@ -190,6 +232,7 @@ test('a grant still being committed cannot play or overwrite the final position 
   assert.equal(await waiting,false);
   assert.equal(first.read().owner,null);
   assert.equal(first.read().playback.position,52);
+  assert.equal(await first.acquire(true),true);
 });
 
 test('leaving while a claim is waiting cancels it, and an unanswered request cannot claim by timeout alone', async t => {
@@ -208,6 +251,49 @@ test('leaving while a claim is waiting cancels it, and an unanswered request can
   assert.equal(await next.acquire(),true);
   assert.equal(next.record.playback.position,8);
   assert.equal(first.owns(),false);
+});
+
+test('closing a preview withdraws its notice without silencing the owner or canceling a later request', async t => {
+  t.mock.timers.enable({apis:['Date']}); // Two gestures can share a timestamp.
+  const tab=browserTabs(), owner=tab('owner'), peer=tab('peer');
+  const original=globalThis.window;
+  globalThis.window=new EventTarget();
+  t.after(()=>{owner.suspend({}); peer.suspend({}); globalThis.window=original;});
+  await owner.acquire();
+  owner.listen(()=>owner.write({position:37},{release:true}));
+  // A browser without BroadcastChannel sends the notice by storage event.
+  const request=async signal=>{
+    const pending=peer.acquire(false,signal);
+    await settled();
+    const value=owner.storage.getItem(owner.requestKey);
+    return {pending, deliver:()=>globalThis.window.dispatchEvent(Object.assign(new Event('storage'),{key:owner.requestKey,newValue:value}))};
+  };
+  const preview=new AbortController();
+  const canceled=await request(preview.signal);
+  preview.abort();
+  assert.equal(await canceled.pending,false);
+  const live=await request();
+  canceled.deliver();
+  assert.equal(owner.owns(),true);
+  live.deliver();
+  peer.checkRelease();
+  assert.equal(await live.pending,true);
+  assert.equal(peer.record.playback.position,37);
+});
+
+test('two tabs can hand off an audition without changing the paused performance', async () => {
+  const tab=browserTabs(), screen=tab('screen'), left=tab('screen',null,'preview'), right=tab('remote',null,'preview');
+  await screen.acquire(); screen.write({playing:false,position:24});
+  const session=screen.record.session;
+  assert.equal(await left.acquire(),true);
+  right.waitForRelease=()=>left.suspend({});
+  assert.equal(await right.acquire(),true);
+  assert.equal(left.owns(),false);
+  assert.equal(screen.owns(session),true);
+  assert.equal(screen.record.playback.position,24);
+  assert.equal(screen.suspend(screen.record.playback),true);
+  assert.equal(await screen.acquire(true),true);
+  assert.equal(right.owns(),true);
 });
 
 test('a restored page waits for the new queue even if an old request or stream completes first', async () => {
@@ -244,6 +330,54 @@ test('late HTTP replies cannot undo a newer room command or same-revision progre
   assert.equal(isStaleRoomSnapshot(current,current),false);
   assert.equal(isStaleRoomSnapshot({revision:5,server_time:99},current),false);
   assert.equal(isStaleRoomSnapshot({revision:0,server_time:100},{revision:0}),false);
+});
+
+test('only the current stream can switch databases and pending finishes stay with their playlist', async () => {
+  const a={room_id:'first',revision:30,entries:[{...song,status:'completed'}]};
+  const b={...a,room_id:'second',revision:1};
+  let playback=new LocalPlayback({playing:true});
+  const events=new RoomEvents(room=>{
+    playback=playback.forRoom(room);
+    playback.reconcile(room);
+  });
+  events.accept(a,true);
+  playback.command('lead',{level:.6});
+  playback.command('next',{},a.entries);
+  const owner=playback;
+  let reply;
+  const flush=owner.flushFinishes(()=>new Promise(resolve=>reply=resolve),
+    ()=>assert.fail('previous database'),()=>playback===owner);
+  events.accept(b,true);
+  reply(a);
+  await flush;
+  events.accept(a); // A delayed HTTP response has the higher revision.
+  assert.equal(events.room,b);
+  assert.equal(playback.entry.id,song.id); // Same ID must not be filtered out.
+  assert.equal(playback.state.playing,false);
+  assert.equal(playback.state.levels.lead_vocals,.6);
+  assert.equal(playback.nextFinish,undefined);
+  playback=new LocalPlayback(playback.save());
+  events.accept(a,true);
+  assert.equal(playback.nextFinish.entry_id,song.id);
+  assert.equal(playback.entry,null);
+});
+
+test('a revision reset on upgrade pauses an unidentified performance and keeps its writes for the original playlist', () => {
+  const entry={...song,status:'completed'};
+  const saved={entry,playing:true,position:8,room_revision:14,pending_finishes:[{action:'remove',entry_id:'previous'}]};
+  const old={room_id:'same',revision:15,entries:[entry,{...entry,id:'previous'}]};
+  const empty={room_id:'fresh',revision:0,entries:[]};
+  const resumed=new LocalPlayback(saved).forRoom(old);
+  assert.equal(resumed.reconcile(old).playing,true);
+  assert.equal(resumed.position(),8);
+  let switched=new LocalPlayback(saved).forRoom(empty);
+  assert.equal(switched.reconcile(empty).playing,false);
+  assert.equal(switched.entry,null);
+  assert.equal(switched.nextFinish,undefined);
+  switched=new LocalPlayback(switched.save()).forRoom(old);
+  switched.reconcile(old);
+  assert.equal(switched.nextFinish.entry_id,'previous');
+  assert.equal(switched.state.playing,false);
 });
 
 test('tab restoration follows the last grant even when a successor released it, and devices are independent', async () => {
@@ -399,10 +533,15 @@ test('releasing a progress drag after the song ends cannot seek the next entry f
   const local = new LocalPlayback();
   local.reconcile({entries});
   const slider = {value:'148'};
-  let tab='first'; const aims=[];
+  let tab='first'; const aims=[], target=()=>`${tab}:${local.selectionKey}`;
   const dragging = bindSeek(slider, () => local.entry.id,
     () => { if (!dragging()) slider.value = String(local.position()); },
-    (position,entry_id,aimed) => { aims.push(aimed); local.command('seek',{position,entry_id},entries); }, () => tab);
+    (position,entry_id,aimed) => { aims.push(aimed); local.command('seek',{position,entry_id},entries); }, target);
+  slider.onpointerdown();
+  local.reconcile({entries:entries.toReversed()});
+  local.reconcile({entries}); // The row is the same again, but the gesture has expired.
+  slider.value='8'; slider.oninput(); slider.onchange();
+  assert.equal(local.position(),0);
   slider.onpointerdown();
   slider.value = '75'; slider.oninput();
   local.command('next',{entry_id:'one'},entries);
@@ -410,15 +549,16 @@ test('releasing a progress drag after the song ends cannot seek the next entry f
   slider.oninput(); slider.onchange();
   assert.equal(local.position(),0);
   assert.equal(slider.value,'0');
+  const first=target();
   slider.value = '12'; slider.oninput(); slider.onchange(); // Keyboard seek on the new song.
   assert.equal(local.position(),12);
   slider.onpointerdown(); slider.value = '36'; slider.oninput(); slider.onpointercancel();
   assert.equal(slider.value,'12');
   slider.onpointerdown(); tab='second'; slider.value = '20'; slider.oninput(); slider.onchange();
-  assert.deepEqual(aims,['first']); // Changing the target cancels the drag and its preview.
+  assert.deepEqual(aims,[first]); // Changing the target cancels the drag and its preview.
   assert.equal(slider.value,'12');
   slider.value = '20'; slider.oninput(); slider.onchange();
-  assert.deepEqual(aims,['first','second']);
+  assert.deepEqual(aims,[first,target()]);
 });
 
 let frame;
@@ -440,7 +580,7 @@ const metadata = {sample_rate:48000, channels:2, frames:960000, chunk_frames:960
 const fetchAudio = async url => ({ok:true,json:async()=>metadata,arrayBuffer:async()=>url});
 globalThis.fetch = fetchAudio;
 const song = {id:'one',job_id:'one',duration:20,artifacts:{mv:'video.mp4',instrumental_preview:'instrumental',backing_vocals_preview:'backing',lead_vocals_preview:'lead'}};
-const state = {current_id:'one',position:3,started_at:100,playing:true,mix:'karaoke'};
+const state = {current_id:'one',position:3,started_at:100,playing:true,levels:{instrumental:1,backing_vocals:1,lead_vocals:0}};
 function setup(onEnd=()=>{}) {
   let position=0, since=10, p;
   const video = Object.assign(new EventTarget(), {readyState:4,load(){},removeAttribute(name){delete this[name];},
@@ -877,6 +1017,62 @@ test('an in-flight finish transfers with the audio session; the old response can
   assert.deepEqual(sent,['one','two']); assert.equal(second.pendingFinishes.length,0);
 });
 
+test('a failed receipt write retries locally, including after another tab takes over', async () => {
+  const entries=['one','two'].map(id=>({...song,id,status:'completed'}));
+  let local=new LocalPlayback();
+  local.reconcile({entries});
+  local.command('next',{},entries);
+  local.command('remove',{},entries);
+  const sent=[], send=async item=>sent.push([item.action,item.entry_id]);
+  for (let i=0;i<2;i++)
+    await assert.rejects(local.flushFinishes(send,()=>{},()=>true,()=>false));
+  assert.deepEqual(sent,[['finish','one']]);
+  local=new LocalPlayback(local.save());
+  await local.flushFinishes(send,()=>{});
+  assert.deepEqual(sent,[['finish','one'],['remove','two']]);
+  assert.deepEqual(local.pendingFinishes,[]);
+});
+
+test('a finish refused after loss of media leaves the row available even if the receipt arrives late', async () => {
+  const entries=[{...song,status:'completed'}], local=new LocalPlayback();
+  const events=new RoomEvents(room=>local.reconcile(room));
+  events.accept({entries,revision:1},true);
+  local.command('next',{},entries);
+  assert.equal(local.entry,null);
+  const reply={entries:[{...song,status:'failed'}],revision:1};
+  const latest={entries:[...reply.entries,{...song,id:'two'}],revision:2};
+  events.accept(latest,true);
+  assert.equal(local.entry.id,'two');
+  const accept=view=>{ if (!events.accept(view)) local.reconcile(events.room); };
+  await assert.rejects(local.flushFinishes(async()=>reply, accept, ()=>true, ()=>false), /未能保存/);
+  assert.equal(events.room,latest);
+  assert.equal(local.isFinished(song.id),false);
+  assert.equal(local.entry.status,'failed');
+  await local.flushFinishes(()=>assert.fail('already confirmed'),()=>{});
+  assert.equal(local.nextFinish,undefined);
+});
+
+test('resuming at the last sample allows one natural finish, and seeking alone never counts as singing', async () => {
+  const entry={...song,status:'completed'}, room={entries:[entry]};
+  const local=new LocalPlayback({entry,position:song.duration,positioned:true});
+  const p=setup(()=>local.command('next',{entry_id:song.id},room.entries));
+  p.onTick=position=>output(local,position);
+  try {
+    local.command('play',{},room.entries);
+    const {position}=local.reconcile(room);
+    await p.unlock(); await p.load(song,position);
+    local.command('ready',{},room.entries);
+    await p.apply(local.reconcile(room),0);
+    assert.ok(p.sources.every(s=>s.length>0));
+    assert.equal(local.playedAt,null);
+    assert.equal(local.nextFinish,undefined);
+    p.context.currentTime+=1; frame(); frame();
+    assert.equal(local.entry,null);
+    assert.equal(local.pendingFinishes.length,1);
+    assert.ok(local.nextFinish.playback_started_at>0);
+  } finally {p.dispose();}
+});
+
 test('manual preparation actions cover failures and backoff without interrupting an older performance', () => {
   assert.deepEqual(preparationRetry({status:'failed'}),{action:'retry',label:'重试'});
   assert.deepEqual(preparationRetry({status:'completed',video_refresh_error:{}}),{action:'retry',label:'重试更新'});
@@ -926,6 +1122,10 @@ test('a failed start stays on the selected song for retry across a handoff', () 
   assert.equal(view.current_id,song.id);
   assert.equal(view.playing,false);
   assert.equal(view.load_error,'音轨加载失败');
+  local.command('next',{entry_id:song.id},room.entries);
+  assert.equal(local.entry.id,'preparing');
+  assert.equal(local.state.playing,false);
+  assert.equal(local.nextFinish.playback_started_at,null);
   peer.command('play',{},room.entries);
   assert.equal(peer.state.load_error,'');
   assert.equal(peer.reconcile(room).current_id,song.id);
@@ -1108,7 +1308,11 @@ test('skip intro lands at the baked count-in and seeks all stems without resetti
     assert.equal(p.introSkipTarget(7.25),12.25);
     assert.equal(p.introSkipTarget(12.24),12.25); // Stay available until the count-in starts.
     for (const position of [-1,12.25,16.25,19,NaN]) assert.equal(p.introSkipTarget(position),null);
-    const oldSources=[...p.sources], target=p.introSkipTarget(local.position());
+    p.context.currentTime=p.anchor+10;
+    const oldSources=[...p.sources], target=p.introSkipTarget();
+    p.context.currentTime=p.anchor+13;
+    assert.ok(local.position()<target); // The display tick has not caught up.
+    assert.equal(p.introSkipTarget(),null);
     local.command('seek',{entry_id:entry.id,position:target},[entry]);
     await p.apply({...local.state,current_id:entry.id},0);
     assert.ok(oldSources.every(source=>source.stopped));
@@ -1509,21 +1713,21 @@ test('the remote clock starts after audio preparation and preserves the full cou
   } finally { p.clear(); }
 });
 
-test('stems begin together; mode and volume changes do not restart or seek', async () => {
+test('stems begin together and changing their levels does not restart or seek', async () => {
   const p=setup();await p.unlock();await p.load(song);await p.apply(state,clockOffset());
   assert.equal(p.sources.length,3);
   assert.deepEqual(p.sources.map(s=>s.started),[p.sources[0].started,p.sources[0].started,p.sources[0].started]);
   assert.deepEqual(p.gains.map(g=>g.gain.value),[1,1,0]);
   const originalSources=[...p.sources], originalPosition=p.video.currentTime;
-  await p.apply({...state,mix:'instrumental'},clockOffset());p.setVolume(.4);
+  await p.apply({...state,levels:{...state.levels,backing_vocals:0}},clockOffset());
   assert.deepEqual(p.sources,originalSources);assert.equal(p.video.currentTime,originalPosition);
-  assert.deepEqual(p.gains.map(g=>g.gain.value),[1,0,0]);assert.equal(p.master.gain.value,.4);
-  await p.apply({...state,mix:'original'},clockOffset());
+  assert.deepEqual(p.gains.map(g=>g.gain.value),[1,0,0]);
+  await p.apply({...state,levels:{...state.levels,lead_vocals:1}},clockOffset());
   assert.deepEqual(p.gains.map(g=>g.gain.value),[1,1,1]);assert.deepEqual(p.sources,originalSources);
-  await p.apply({...state,mix:'custom',levels:{instrumental:.8,backing_vocals:.35,lead_vocals:.2}},clockOffset());
+  await p.apply({...state,levels:{instrumental:.8,backing_vocals:.35,lead_vocals:.2}},clockOffset());
   assert.deepEqual(p.gains.map(g=>g.gain.value),[.8,.35,.2]);
   assert.deepEqual(p.sources,originalSources);assert.equal(p.video.currentTime,originalPosition);
-  assert.equal(p.master.gain.value,.4);
+  assert.equal(p.master.gain.value,1);
   p.setLevels({backing_vocals:0});
   assert.deepEqual(p.gains.map(g=>g.gain.value),[.8,0,.2]);
   await p.apply({...state,levels:{instrumental:0,backing_vocals:0,lead_vocals:0}},clockOffset());
@@ -2139,7 +2343,7 @@ test('a missing window drains already rendered audio before reporting buffering'
     // still in window 0. A mix change must not cause an early rebuffer.
     assert.ok(p.hasAudio(p.position()));
     await p.load({...song,duration:80},p.position());
-    await p.apply({...state,position:0,mix:'original'},clockOffset());
+    await p.apply({...state,position:0,levels:{...state.levels,lead_vocals:1}},clockOffset());
     assert.deepEqual(waiting,[]);
     assert.equal(p.anchor,anchor);
     p.context.currentTime=anchor+8.19; frame(); frame();
@@ -2421,7 +2625,13 @@ test('a display reports only changes, one request at a time, and recovers a drop
   fail=true; display.resync(); await settled();
   for (let i=0;i<60;i++) { display.report(); t.mock.timers.tick(500); await settled(); }
   assert.equal(sent.length,12); // Back off at 1, 2, 4 and 8 s, however often playback ticks.
-  fail=false; display.resync(); assert.equal(sent.length,13); release(); await settled();
+  assert.equal(display.delayed,true);
+  assert.deepEqual(display.role(),{});
+  fail=false; display.resync();
+  assert.equal(sent.length,12); // Reopening SSE doesn't reset the backoff or prove a POST succeeded.
+  assert.deepEqual(display.role(),{});
+  t.mock.timers.tick(1000); assert.equal(sent.length,13); release(); await settled();
+  assert.deepEqual(display.role(),{display_session:display.session});
 });
 
 function remoteControl(options={}) {
@@ -2540,6 +2750,34 @@ test('a remote sends its commands one at a time, in the order they were pressed'
   void control.command('next'); await settled();
   assert.deepEqual(sent,['c1','c2','c3','c5','c6','c8']);
   t.mock.timers.tick(3000);
+});
+
+test('a matching receipt unblocks the next POST even when the first HTTP response has not arrived', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const late of [false,true]) {
+    const {control,receive,tv,sent}=remoteControl();
+    let reject;
+    control.send=(path,body)=>{
+      sent.push(body.action);
+      if (body.action==='play') return new Promise((_,fail)=>{reject=fail;});
+    };
+    receive(tv({playing:false,phase:'paused'}));
+    const play=control.command('play');
+    await settled();
+    if (late) t.mock.timers.tick(3000);
+    const pause=control.command('pause');
+    receive(tv({},{results:[{command_id:'other',status:'applied'}]}));
+    await settled();
+    assert.deepEqual(sent,['play']);
+    receive(tv({},{results:[{command_id:'c1',status:'applied'}]}));
+    assert.equal(await play,late?'timeout':'applied');
+    await settled();
+    assert.deepEqual(sent,['play','pause']);
+    reject(new Error('lost HTTP reply'));
+    receive(tv({playing:false,phase:'paused'},{results:[{command_id:'c2',status:'applied'}]}));
+    assert.equal(await pause,'applied');
+    assert.equal(control.toggleAction(),'play');
+  }
 });
 
 test('two play button taps reverse each other even while the first display report is in flight', async t => {

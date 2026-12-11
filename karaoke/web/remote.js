@@ -37,7 +37,10 @@ export class RemoteDisplay {
     this.results = new Set();
     this.done = new Map();
     this.handled = 0;
-    if (this.tab) this.generation = this.host.nextGeneration();
+    if (this.tab) {
+      this.generation = this.host.nextGeneration();
+      if (!this.generation) return this.stop();
+    }
     this.session = this.tab ? `${this.tab}:${this.generation}` : null;
     this.host.changed?.();
   }
@@ -46,7 +49,8 @@ export class RemoteDisplay {
     if (session) this.send('/v1/remote/display/leave', {session}).catch(() => {});
     this.start(null);
   }
-  role() { return this.session ? {display_session:this.session} : {}; }
+  get delayed() { return this.failures >= 2; }
+  role() { return this.session && !this.delayed && !this.stuck ? {display_session:this.session} : {}; }
 
   // The service fences registrations by generation. A slow old register or
   // leave cannot replace a new session or hold up its first report.
@@ -54,6 +58,7 @@ export class RemoteDisplay {
     if (!this.session || this.registering || this.stuck) return;
     if (this.unconfirmed >= REGISTRATIONS) return this.giveUp(COOKIE_HINT);
     if (this.connected || this.unconfirmed) this.renew();
+    if (!this.session) return;
     const {session, generation, instance, key} = this;
     this.registering = true;
     let retried = false;
@@ -84,7 +89,9 @@ export class RemoteDisplay {
   giveUp(reason) {
     this.connected = this.confirmed = false;
     this.stuck = reason;
+    this.cancelClaims();
     this.host.stuck?.(reason);
+    this.host.reconnect?.();
   }
   resync({id} = {}) {
     clearTimeout(this.registerTimer);
@@ -92,7 +99,6 @@ export class RemoteDisplay {
     this.id = id;
     this.connected = true;
     this.last = null;
-    this.retrying(0);
     this.report();
   }
   retrying(failures) {
@@ -114,15 +120,24 @@ export class RemoteDisplay {
       await this.send('/v1/remote/display/state', {...state, session, seq:this.seq++, results});
       if (this.session !== session) return;
       for (const result of results) this.results.delete(result);
+      const recovering = this.delayed;
       this.failures = this.unconfirmed = 0;
       if (this.stuck) { this.stuck = false; this.host.stuck?.(null); }
-      if (!this.confirmed) { this.confirmed = true; this.host.changed?.(); }
+      if (!this.confirmed || recovering) { this.confirmed = true; this.host.changed?.(); }
+      if (recovering) this.host.reconnect?.();
     } catch (error) {
       if (this.session !== session) return;
       this.last = null;
       if (error?.status === 404) { this.register(); this.connected = false; return; }
       if (refused(error)) return this.giveUp(error.message);
       this.retrying(this.failures + 1);
+      if (this.failures === 2) {
+        // Keep the room stream and backoff, but let the server expire this
+        // display so phones stop extrapolating a clock we can't update.
+        this.cancelClaims();
+        this.host.changed?.();
+        this.host.reconnect?.();
+      }
     } finally {
       if (this.session === session) {
         this.sending = false;
@@ -136,7 +151,7 @@ export class RemoteDisplay {
     clearTimeout(this.claimRetry);
   }
   async receive({session, through}, retries = 2) {
-    if (!this.session || session !== this.session || !this.host.owns()) return;
+    if (!this.session || this.delayed || this.stuck || session !== this.session || !this.host.owns()) return;
     this.through = through;
     if (this.claiming && !this.claiming.signal.aborted) return;
     clearTimeout(this.claimRetry);
@@ -240,13 +255,14 @@ export class RemoteControl {
     this.managing = this.managing ? null : {};
     this.select(this.chosen);
   }
-  receive(snapshot) {
+  receive(snapshot, reset = false) {
     const previous = this.display;
     this.snapshot = snapshot && {displays:snapshot.displays.filter(d => d.state.revisions)};
-    if (previous && !this.display) {
-      // Freeze the actual report, without any pending previews.
+    if (reset || (previous && !this.display)) {
+      // Freeze the last report across a disconnect, never across databases.
       this.targets = {};
-      this.state = this.view(previous.state);
+      if (reset) this.entry = null;
+      this.state = this.view(reset ? null : previous.state);
       this.state.position = this.position();
       this.state.started_at = null;
     }
@@ -257,7 +273,10 @@ export class RemoteControl {
     if (id !== this.chosen) { this.chosen = id; this.choose(id); }
     const display = this.display, prior = this.target();
     const sameSession = display && prior?.id === id && prior.session === display.session;
-    if (!sameSession) this.posting = Promise.resolve();
+    if (!sameSession) {
+      this.admitting = null;
+      this.posting = Promise.resolve();
+    }
     if (!sameSession || !sameSelection(prior, display.state)) this.targets = {};
     if (display) {
       this.name = display.name;
@@ -274,6 +293,7 @@ export class RemoteControl {
         this.settle(key, display ? 'stale' : 'offline');
     }
     for (const {command_id, status} of display?.results || []) {
+      if (this.admitting?.id === command_id) this.admitting.resolve();
       const command = this.pending.get(command_id);
       if (!command?.sent) continue;
       this.acknowledged = Math.max(this.acknowledged, command.sequence);
@@ -345,14 +365,18 @@ export class RemoteControl {
         timer:setTimeout(() => fail('timeout'), this.wait)});
     });
     this.changed();
-    // Serialise HTTP requests, not taps. Acceptance is not a display result.
+    // Either the POST or this command's receipt proves it reached the queue.
+    // A UI timeout alone must never let a later tap overtake it.
     this.posting = this.posting.then(() => {
       const command = this.pending.get(id);
       if (!command || target !== this.target(action)) return;
       if (Date.now()/1000 >= command.at + this.wait/1000) return fail('timeout');
       command.sent = true;
-      return this.send(`/v1/remote/displays/${encodeURIComponent(target.id)}/commands`, body);
-    }).catch(error => fail(error.message));
+      const admitted = new Promise(resolve => { this.admitting = {id, resolve}; });
+      return Promise.race([admitted, this.send(`/v1/remote/displays/${encodeURIComponent(target.id)}/commands`, body)]);
+    }).catch(error => fail(error.message)).finally(() => {
+      if (this.admitting?.id === id) this.admitting = null;
+    });
     return answer;
   }
 }

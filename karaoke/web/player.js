@@ -107,10 +107,8 @@ export class Player {
     this.onTick = onTick;
     this.onEnd = onEnd;
     this.sources = [];
-    this.volume = 1;
     this.anchor = null;
     this.unlocked = false;
-    this.mode = 'karaoke';
     this.levels = {instrumental:1, backing_vocals:1, lead_vocals:0};
     this.pitch = 0;
     this.pitchFactory = pitchFactory;
@@ -321,7 +319,7 @@ export class Player {
       this.onSoundChange?.();
     };
     this.master = this.context.createGain();
-    this.master.gain.value = this.volume;
+    this.master.gain.value = 1;
     this.master.connect(this.context.destination);
     this.gains = [0, 1, 2].map(() => {
       const gain = this.context.createGain();
@@ -384,16 +382,6 @@ export class Player {
       throw new Error(this.pitchError.message || '升降调初始化失败，请刷新播放页');
     }
     this.pitchChain?.setPitch(this.pitch);
-  }
-
-  setVolume(value) {
-    this.volume = value;
-    if (this.master) this.master.gain.setTargetAtTime(value, this.context.currentTime, 0.02);
-  }
-
-  setMix(mode) {
-    this.mode = mode;
-    this.setLevels({instrumental:1, backing_vocals:mode === 'instrumental' ? 0 : 1, lead_vocals:mode === 'original' ? 1 : 0});
   }
 
   setLevels(levels) {
@@ -504,7 +492,7 @@ export class Player {
     } catch { /* Optional metadata must not prevent playback. */ }
   }
 
-  introSkipTarget(position) {
+  introSkipTarget(position = this.position()) {
     return Number.isFinite(this.introStart) && Number.isFinite(position) &&
       this.introStart >= 5 && position >= 0 && position < this.introStart ? this.introStart : null;
   }
@@ -559,8 +547,7 @@ export class Player {
 
   apply(state, clockOffset, owns = () => true) {
     this.setPitch(state.pitch_semitones || 0);
-    if (state.levels) this.setLevels(state.levels);
-    else this.setMix(state.mix);
+    this.setLevels(state.levels);
     if (!this.ready || this.entry?.id !== state.current_id) return;
     const position = Math.min(this.entry.duration, state.position);
     if (!state.playing || !state.started_at || !this.unlocked) {

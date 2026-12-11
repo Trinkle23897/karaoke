@@ -20,7 +20,7 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 网页使用 `GET /v1/room/events` 的 SSE 长连接，不轮询。初次连接和漏过更新时收到 `room` 完整快照；连续更新收到 `room_patch`。同一次状态变化共用一次快照读取和 JSON 编码。
 
-完整快照带 `stream`（服务实例标识）和 `sequence`（推送序号，区别于命令的 `revision`）。补丁带同一 `stream`、`base`、`sequence`、`changes` 和 `collections`。`changes` 替换顶层字段。`entries`、`history`、`library` 按 ID 提供 `upsert`、`remove`。已唱记录只在开头新增时，`history.prepend` 为 `true`，把 `upsert` 中的记录按给定顺序插到原列表前面。其他顺序变化附完整 ID 列表 `order`。包含重复 ID 的旧列表直接整体替换。客户端只有持有同一流的 `base` 才应用补丁，否则重连取完整快照。`server_time` 和本连接的 `playback_entry` 随每帧发送，不放进共享缓存。慢连接只保留一次更新通知，不累积补丁队列。每份共享快照的待唱列表和曲库复用同一批任务记录，目录信息只读取一次。
+HTTP 和 SSE 的房间快照共用 `stream`（服务实例标识）和 `sequence`（快照序号）。命令的 `revision` 相同时，按同一实例的 `sequence` 判断准备进度的新旧。补丁带同一 `stream`、`base`、`sequence`、`changes` 和 `collections`。`changes` 替换顶层字段。`entries`、`history`、`library` 按 ID 提供 `upsert`、`remove`。已唱记录只在开头新增时，`history.prepend` 为 `true`，把 `upsert` 中的记录按给定顺序插到原列表前面。其他顺序变化附完整 ID 列表 `order`。包含重复 ID 的旧列表直接整体替换。客户端只有持有同一流的 `base` 才应用补丁，否则重连取完整快照。`server_time` 和本连接的 `playback_entry` 随每帧发送，不放进共享缓存。慢连接只保留一次更新通知，不累积补丁队列。每份共享快照的待唱列表和曲库复用同一批任务记录，目录信息只读取一次。
 
 曲库按索引读取排队／运行任务、已完成／可恢复媒体及所有待唱项，并补齐这些来源的最新记录；任务总数超过 1,000 条也保留旧成品。没有成品媒体且已移出待唱的历史失败不参与快照，任务记录和检查点仍保留，供查询及再次点歌时复用。
 
@@ -91,7 +91,7 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 `instance` 取自 SSE 房间快照的 `stream`。每次重新开启、接管或服务重启时使用新会话和递增的 `generation`。同一编号只能重试同一次有效注册。播放屏连接房间 SSE 时带 `display_session` 和 Cookie。服务端发送 `remote_ready {id}` 或要求重新注册的 `remote_register`。关闭遥控时向 `display/leave` 提交 `{session}`，旧指令随会话作废。普通断线保留 3 秒重连时间。
 
-播放屏通过 `display/state` 上报 `session`、递增的 `seq`、选曲编号 `selection`、本机各组操作的 `revisions`、播放状态和 `results`。首次上报成功后才上线。`playing` 表示播放意图。只有音频输出越过本次起播位置后，`phase` 才是 `playing`，手机按 `position` 和服务端时间 `started_at` 推算进度。`all_skipped` 表示所有待唱项已被本机跳过，`queue_pending` 表示歌单写入尚待确认。
+播放屏通过 `display/state` 上报 `session`、递增的 `seq`、选曲编号 `selection`、本机各组操作的 `revisions`、播放状态和 `results`。首次上报成功后才上线。`entry_status` 是播放屏看到的当前条目准备状态。手机据此显示控件，区分跳过准备中的歌和结束一首可唱的歌。`playing` 表示播放意图。只有音频输出越过本次起播位置后，`phase` 才是 `playing`，手机按 `position` 和服务端时间 `started_at` 推算进度。`all_skipped` 表示所有待唱项已被本机跳过，`queue_pending` 表示歌单写入尚待确认。
 
 手机连接同一 SSE 接口，带 `watch=1`，订阅 `remote` 事件，内容是各屏公开编号、名称、会话、状态和最近 16 个结果。两种角色互斥。普通浏览者不会收到遥控状态或指令。
 

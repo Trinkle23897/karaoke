@@ -1,7 +1,9 @@
 // Room revisions order commands; progress and cache updates can share a revision.
 export function isStaleRoomSnapshot(incoming, current) {
-  return incoming.revision < current.revision ||
-    (incoming.revision === current.revision && incoming.server_time < current.server_time);
+  if (incoming.revision !== current.revision) return incoming.revision < current.revision;
+  if (incoming.stream && incoming.stream === current.stream && incoming.sequence !== current.sequence)
+    return incoming.sequence < current.sequence;
+  return incoming.server_time < current.server_time;
 }
 
 export function applyRoomPatch(current, patch) {
@@ -49,7 +51,7 @@ export class RoomEvents {
   // can resume playback: an old reply may still contain a removed song.
   accept(room, fromStream = false) {
     const first = !this.room;
-    const newRoom = first || room.room_id !== this.room.room_id;
+    const newRoom = first || room.room_id !== this.room.room_id || (room.stream && room.stream !== this.instance);
     if (newRoom ? !fromStream : isStaleRoomSnapshot(room, this.room)) return false;
     if (fromStream) this.instance = room.stream;
     this.room = room;
@@ -176,6 +178,10 @@ function grantPlayback(claim, key) {
 
 const HANDOFF_MS = 1800;
 export const playbackKey = 'karaokeBrowserPlayback';
+const selectionKey = (room, selection, entry) => `${room}:${selection}:${entry?.id}`;
+export function playbackTarget({session, playback}, selection = selectionKey(playback.room_id, playback.selection || 0, playback.entry)) {
+  return `${session}:${playback.room_stream}:${selection}`;
+}
 
 export class PlaybackTabs {
   constructor(storage, id, tabStorage, {grant = grantPlayback, key = playbackKey} = {}) {
@@ -239,45 +245,72 @@ export class PlaybackTabs {
         if (!value || value !== this.storage?.getItem(this.requestKey)) return;
         notice = JSON.parse(value);
       } catch { return; }
-      if (!notice?.session || (fromStorage && notice.broadcast && this.channel)) return;
+      if (!notice?.target || (fromStorage && notice.broadcast && this.channel)) return;
       const elapsed = Date.now() - notice.at;
-      if (elapsed >= 0 && elapsed < HANDOFF_MS && this.owns(notice.session)) yieldAudio();
+      if (elapsed < 0 || elapsed >= HANDOFF_MS || !this.owns()) return;
+      // Validate before stopping sound. The same session may already be
+      // singing a different selection, including the same song a second time.
+      if (notice.target !== playbackTarget(this.record) || yieldAudio(notice) === false) this.withdraw(value);
     };
     if (typeof BroadcastChannel !== 'undefined') {
       this.channel = new BroadcastChannel(this.key);
       this.channel.onmessage = ({data}) => yieldIfRequested(data);
     }
     this.onStorage = e => {
-      if (e.key === this.key || e.key === null) this.checkRelease?.();
+      if (e.key === this.key || e.key === this.requestKey || e.key === null) this.checkRelease?.();
       if (e.key === this.requestKey) yieldIfRequested(e.newValue, true);
     };
     window.addEventListener('storage', this.onStorage);
   }
-  waitForRelease(session) {
+  withdraw(value) {
+    try {
+      if (this.storage.getItem(this.requestKey) === value) this.storage.removeItem(this.requestKey);
+    } catch { /* The notice also expires if this page disappears. */ }
+  }
+  waitForRelease(target, {pause = false, isRetired, signal} = {}) {
+    if (this.checkRelease || signal?.aborted || playbackTarget(this.read()) !== target) return Promise.resolve(false);
     return new Promise(resolve => {
-      const value = JSON.stringify({session, id:`${this.id}:${++this.sequence}`, at:Date.now(), broadcast:Boolean(this.channel)});
+      const retired = isRetired?.();
+      const value = JSON.stringify({target, pause, retired,
+        id:`${this.id}:${++this.sequence}`, at:Date.now(), broadcast:Boolean(this.channel)});
       this.storage.setItem(this.requestKey, value);
-      const done = () => {
+      const done = valid => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
         this.checkRelease = null;
-        try {
-          if (this.storage.getItem(this.requestKey) === value) this.storage.removeItem(this.requestKey);
-        } catch { /* The notice also expires if this page disappears. */ }
-        resolve();
+        this.withdraw(value);
+        resolve(valid);
       };
-      const timer = setTimeout(done, HANDOFF_MS);
-      this.checkRelease = () => {
+      const cancel = () => done(false);
+      this.checkRelease = (expired = false) => {
         const record = this.read();
-        if (!this.claiming || !record.owner || record.session !== session) done();
+        if (playbackTarget(record) !== target) return done(false);
+        if (!record.owner || (pause && !record.playback.playing)) return done(true);
+        if (isRetired?.() !== retired) return done(false);
+        try {
+          if (this.storage.getItem(this.requestKey) !== value) return done(false);
+        } catch { return done(false); }
+        if (expired) done(!pause);
       };
+      const timer = setTimeout(this.checkRelease, HANDOFF_MS, true);
+      signal?.addEventListener('abort', cancel, {once:true});
       this.channel?.postMessage(value);
       this.checkRelease();
     });
   }
-  acquire(restore = false, signal) {
-    if (signal?.aborted) return Promise.resolve(false);
-    if (this.claiming) return this.claiming;
+  // A preview borrows the sound output, never the screen's session. Closing
+  // it before the pause withdraws the notice; after the pause the screen stays.
+  async pauseOwner(target, signal) {
+    if (this.claiming || !this.read().owner) return false;
+    return await this.waitForRelease(target, {pause:true, signal}) && !signal.aborted &&
+      playbackTarget(this.read()) === target && !this.record.playback.playing;
+  }
+  acquire({restore = false, idle = false, target = playbackTarget(this.read()), isRetired,
+    signal, prompt = true, allowed = () => true} = {}) {
+    if (signal?.aborted || !allowed()) return Promise.resolve(false);
     const current = this.read(), expectedSession = current.session, saved = this.suspendedSession;
+    if (playbackTarget(current) !== target || (idle && current.owner)) return Promise.resolve(false);
+    if (this.claiming) return this.claiming;
     if (restore) {
       this.suspendedSession = undefined;
       if (current.owner || saved === undefined || (saved !== null && saved !== expectedSession)) return Promise.resolve(false);
@@ -285,23 +318,25 @@ export class PlaybackTabs {
 
     const cancel = () => { if (this.claiming === pending) this.cancelClaim(); };
     const pending = Promise.resolve().then(async () => {
-      if (pending !== this.claiming) return false;
+      const active = () => pending === this.claiming && allowed() && playbackTarget(this.read()) === target;
+      if (!active()) return false;
       let abandoned = false;
       if (current.owner) {
-        await this.waitForRelease(expectedSession);
-        if (pending !== this.claiming || this.read().session !== expectedSession) return false;
+        const valid = await this.waitForRelease(target, {isRetired});
+        if (!valid || !active()) return false;
         if (this.record.owner) {
-          abandoned = window.confirm('另一个播放页没有回应。确定已经关闭那个页面，再接管播放？');
+          abandoned = prompt && window.confirm(this.key === playbackKey ?
+            '另一个播放页没有回应。确定已经关闭那个页面，再接管播放？' :
+            '另一个试听页没有回应。确定已经关闭那个页面，再使用声音？');
           if (!abandoned) return false;
         }
       }
       const session = `${this.id}:${++this.sequence}`;
-      const eligible = () => pending === this.claiming && this.read().session === expectedSession &&
-        (!this.record.owner || abandoned);
+      const eligible = () => active() && (!this.record.owner || abandoned);
       const publish = () => {
         if (!eligible()) return false;
         const {playback} = this.record;
-        const silent = restore && (saved === null || !this.raw);
+        const silent = idle || (restore && (saved === null || !this.raw));
         return this.write(silent ? {...playback, playing:false} : playback, {session});
       };
       if (!this.storage) return publish();
@@ -313,8 +348,9 @@ export class PlaybackTabs {
       try {
         if (!await reserve(expectedSession)) {
           // A contender that just lost a live handoff must not steal it back.
-          if (restore || (current.owner && !abandoned) || !eligible() || !prior || prior === expectedSession ||
-              !window.confirm('播放权与本机记录不一致。确定已关闭其他播放页，再恢复播放权？') ||
+          if (restore || !prompt || (current.owner && !abandoned) || !eligible() || !prior || prior === expectedSession ||
+              !window.confirm(this.key === playbackKey ? '播放权与本机记录不一致。确定已关闭其他播放页，再恢复播放权？' :
+                '试听记录不一致。确定已关闭其他试听页，再使用声音？') ||
               !await reserve(prior)) return false;
         }
         // Only a committed grant may be published. Undo our own reservation
@@ -339,7 +375,7 @@ export class PlaybackTabs {
   }
   cancelClaim() {
     this.claiming = null;
-    this.checkRelease?.();
+    this.checkRelease?.(true);
   }
   suspend(playback) {
     this.cancelClaim();
@@ -362,7 +398,7 @@ export class LocalPlayback {
     this.selection = saved?.selection || 0;
     this.roomId = saved?.room_id;
     this.otherFinishes = saved?.other_finishes;
-    this.roomRevision = saved?.room_revision || 0;
+    this.cursor = {revision:saved?.room_revision || 0, stream:saved?.room_stream, sequence:saved?.room_sequence};
     this.state = {playing:saved?.playing === true, load_error:saved?.load_error || '',
       position:bounded(saved?.position, 0, Infinity, 0), started_at:null,
       levels:{instrumental:1, backing_vocals:1, lead_vocals:bounded(saved?.levels?.lead_vocals, 0, 1, 0)},
@@ -382,7 +418,7 @@ export class LocalPlayback {
   // Only a fresh room stream may switch databases. Retain outstanding writes
   // for the original database without ever sending them to its replacement.
   forRoom({room_id:roomId, revision, entries}) {
-    if (!roomId || roomId === this.roomId || (!this.roomId && revision >= this.roomRevision)) return this;
+    if (!roomId || roomId === this.roomId || (!this.roomId && revision >= this.cursor.revision)) return this;
     const other = {...this.otherFinishes}, pending = [...(other[roomId] || [])];
     delete other[roomId];
     // An older browser record has no database ID. After a revision reset,
@@ -396,18 +432,28 @@ export class LocalPlayback {
       levels:this.state.levels, lead_restore:this.state.lead_restore, pending_finishes:pending, other_finishes:other});
   }
 
+  needsRoom(room) {
+    return (this.roomId != null && this.roomId !== room.room_id) || isStaleRoomSnapshot(room, this.cursor);
+  }
+
   reconcile(room, clockOffset = 0, owner = true) {
     this.canRecord = room.playback_protocol === 1;
-    this.behind = (this.roomId != null && this.roomId !== room.room_id) || room.revision < this.roomRevision;
-    if (!this.behind) {
+    this.behind = this.needsRoom(room);
+    if (owner && !this.behind) {
       this.roomId = room.room_id;
-      this.roomRevision = room.revision ?? this.roomRevision;
-      this.updateSelection(room, clockOffset, owner);
+      this.cursor = {revision:room.revision ?? this.cursor.revision, stream:room.stream, sequence:room.sequence};
+      this.updateSelection(room, clockOffset);
+    } else if (!owner && !this.behind && this.entry) {
+      // Followers can show preparation progress. Only the owner's saved
+      // selection decides which song and media are ready for a gesture.
+      const row = room.entries.find(entry => entry.id === this.entry.id);
+      if (row?.job_id === this.entry.job_id && row.status === this.entry.status &&
+          row.playback_version === this.entry.playback_version) this.entry = row;
     }
     return {...room, ...this.state, current_id:this.entry?.id || null};
   }
 
-  updateSelection(room, clockOffset, owner) {
+  updateSelection(room, clockOffset) {
     if (this.skipped.size) this.skipped = new Set(room.entries.filter(e => this.skipped.has(e.id)).map(e => e.id));
     const available = entry => !this.skipped.has(entry.id) && !this.isFinished(entry.id);
     const first = room.entries.find(available) || null;
@@ -420,9 +466,8 @@ export class LocalPlayback {
       const queued = room.entries.find(entry => entry.id === this.entry.id);
       const watched = room.playback_entry?.job_id === this.entry.job_id ? room.playback_entry : null;
       const updated = queued || watched || room.library?.find(entry => entry.job_id === this.entry.job_id);
-      const continuing = owner ? this.live : this.state.playing && this.playedAt !== null;
-      if (!queued && !continuing) {
-        if (owner && this.playedAt !== null && !room.history?.some(song => song.id === this.entry.id))
+      if (!queued && !this.live) {
+        if (this.playedAt !== null && !room.history?.some(song => song.id === this.entry.id))
           this.finish('record_played', clockOffset);
         this.select(first, this.state.playing);
       } else if (updated) this.entry = {...updated, id:this.entry.id};
@@ -451,7 +496,7 @@ export class LocalPlayback {
     return this.state.started_at === null ? this.state.position : this.livePosition;
   }
 
-  get selectionKey() { return `${this.roomId}:${this.selection}:${this.entry?.id}`; }
+  get selectionKey() { return selectionKey(this.roomId, this.selection, this.entry); }
   get allSkipped() { return !this.entry && this.skipped.size > 0; }
 
   observe(entryId, startedAt, position) {
@@ -479,10 +524,8 @@ export class LocalPlayback {
   }
 
   finish(action, clockOffset) {
-    const finished = {action, entry_id:this.entry.id,
-      playback_started_at:this.playedAt === null ? null : this.playedAt + clockOffset};
-    this.pendingFinishes.push(finished);
-    return finished;
+    this.pendingFinishes.push({action, entry_id:this.entry.id,
+      playback_started_at:this.playedAt === null ? null : this.playedAt + clockOffset});
   }
 
   get nextFinish() {
@@ -513,24 +556,36 @@ export class LocalPlayback {
     } finally { this.flushing = false; }
   }
 
+  // Stage only the mutable state. Keep the original clock on failure and
+  // the same receipt objects across commands while a POST is in flight.
+  applyCommand(action, extra, room, clockOffset, persist) {
+    const next = Object.assign(Object.create(LocalPlayback.prototype), this, {
+      state:{...this.state, levels:{...this.state.levels}},
+      skipped:new Set(this.skipped), pendingFinishes:[...this.pendingFinishes],
+    });
+    if (!next.command(action, extra, room.entries, clockOffset)) return null;
+    const view = next.reconcile(room, clockOffset);
+    if (!persist(next.save())) return null;
+    Object.assign(this, next);
+    return view;
+  }
+
   command(action, extra, entries, clockOffset = 0) {
     const state = this.state;
     if (extra.entry_id !== undefined && extra.entry_id !== (this.entry?.id ?? null)) return null;
     if (this.behind && !['lead','pitch','pause','play'].includes(action)) return null;
-    let finished;
     if (action === 'remove' && extra.remove_id && extra.remove_id !== this.entry?.id) {
       if (this.isFinished(extra.remove_id) || !entries.some(e => e.id === extra.remove_id)) return null;
-      finished = {action, entry_id:extra.remove_id, playback_started_at:null};
-      this.pendingFinishes.push(finished);
-      return {finished};
+      this.pendingFinishes.push({action, entry_id:extra.remove_id, playback_started_at:null});
+      return true;
     }
     if (['next','remove'].includes(action)) {
       if (this.entry) {
         if (action === 'next' && (extra.waiting || this.entry.status !== 'completed')) this.skipped.add(this.entry.id);
         else if (!entries.some(e => e.id === this.entry.id)) {
-          if (this.playedAt !== null) finished = this.finish('record_played', clockOffset);
+          if (this.playedAt !== null) this.finish('record_played', clockOffset);
         }
-        else finished = this.finish(action === 'remove' ? 'remove' : 'finish', clockOffset);
+        else this.finish(action === 'remove' ? 'remove' : 'finish', clockOffset);
       }
       const target = entries.find(entry => entry.id !== this.entry?.id && !this.skipped.has(entry.id) && !this.isFinished(entry.id));
       this.select(target || null, state.playing);
@@ -565,12 +620,13 @@ export class LocalPlayback {
         Object.assign(state, {position:playablePosition(extra.position, this.entry.duration), started_at:null});
       }
     }
-    return {finished};
+    return true;
   }
 
   save() {
     const {started_at, ...state} = this.state; // A new owner must establish its own output clock.
-    return {...state, entry:this.entry, selection:this.selection, room_id:this.roomId, room_revision:this.roomRevision,
+    return {...state, entry:this.entry, selection:this.selection, room_id:this.roomId,
+      room_revision:this.cursor.revision, room_stream:this.cursor.stream, room_sequence:this.cursor.sequence,
       position:this.position(), positioned:this.positioned,
       played_at:this.playedAt, pending_finishes:this.pendingFinishes, other_finishes:this.otherFinishes, skipped_ids:[...this.skipped]};
   }

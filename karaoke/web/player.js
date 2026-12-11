@@ -2,16 +2,23 @@
 import {createPitchShift} from './pitch-shift.js';
 import {StemStream} from './stem-stream.js';
 
-// aim() names whatever else the press is for (a remote's display, tab and
-// song); it is read on press, so a slow release cannot aim somewhere else.
-// A keyboard or assistive click has no press, so it aims where it is now.
+// Pointer and Space clicks arrive on release. Keep the offer from the press.
+// Enter, shortcuts and assistive clicks without a press use the current offer.
 export function bindAimedButton(button, act, aim, press = () => {}) {
-  let held;
-  button.onpointerdown = event => { held = {target:aim(), value:press(event)}; };
-  button.onpointercancel = () => { held = null; };
+  const capture = event => ({target:aim(), value:press(event)});
+  let pointer, space;
+  button.onpointerdown = event => { pointer = capture(event); };
+  button.onpointercancel = () => { pointer = null; };
+  button.onkeydown = event => {
+    if (event.repeat && event.key === 'Enter') event.preventDefault();
+    if (!event.repeat && event.code === 'Space') space = capture(event);
+  };
+  button.onblur = () => { space = null; };
   button.onclick = event => {
-    const {target, value} = held && event.detail ? held : {target:aim(), value:press(event)};
-    held = null;
+    const held = event.detail ? pointer : event.isTrusted && space;
+    pointer = null;
+    if (event.isTrusted && !event.detail) space = null;
+    const {target, value} = held || capture(event);
     act(event, target, value);
   };
 }
@@ -30,7 +37,6 @@ export function leadLevel({levels, lead_restore}, step = 0) {
 // A song button acts only on the song it was pressed on, once per tap.
 export function bindSongButton(button, current, act, aim = () => undefined) {
   let lastTap = -Infinity;
-  button.onkeydown = event => { if (event.repeat && event.key === 'Enter') event.preventDefault(); };
   bindAimedButton(button, (event, at, target) => {
     if (button.disabled || !target || target.id !== current()?.id) return;
     if (event.detail) {

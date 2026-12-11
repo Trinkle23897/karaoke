@@ -115,6 +115,7 @@ class RemoteState(BaseModel):
     phase: Literal['locked', 'idle', 'waiting', 'loading', 'playing', 'paused', 'error']
     entry_id: str | None = Field(default=None, max_length=80)
     job_id: str | None = Field(default=None, max_length=80)
+    entry_status: str | None = Field(default=None, max_length=32)
     position: float = Field(ge=0, allow_inf_nan=False)
     started_at: float | None = Field(default=None, allow_inf_nan=False)
     lead: float = Field(ge=0, le=1, allow_inf_nan=False)
@@ -215,6 +216,7 @@ class RoomFeed:
         if generation != self.generation:
             data = self.room.snapshot()
             data.pop('server_time')
+            common = {key: data.pop(key) for key in ('stream', 'sequence')}
             changes, collections = {}, {}
             for key, value in data.items():
                 old = self.data.get(key)
@@ -239,7 +241,6 @@ class RoomFeed:
             self.data = data
             self.generation = generation
             self.personal = {}
-            common = dict(stream=self.stream, sequence=generation)
             self.full = None
             self.delta = ('event: room_patch\ndata: ' + self.encode(dict(common, base=self.base, changes=changes, collections=collections))[:-1]).encode()
         if job_id not in self.personal:
@@ -284,6 +285,8 @@ class RemoteHub:
 
     def __init__(self, instance):
         self.instance = instance
+        # Keep the highest registration per screen until this instance exits.
+        # A delayed registration can arrive after the screen has left.
         self.generations = {}
         self.encoded = None
         self.displays, self.tokens, self.watchers, self.version = {}, {}, set(), 0
@@ -577,8 +580,8 @@ class Room:
         by_id = {job['id']: job for job in jobs}
         featured = self.featured()
         catalog = {song['url']: song for song in reversed(featured)}
-        return {**state, 'entries': [self.describe(e, by_id.get(e['job_id']), catalog=catalog)
-                                   for e in state['entries']],
+        return {**state, 'stream': self.feed.stream, 'sequence': self.updates.generation,
+                'entries': [self.describe(e, by_id.get(e['job_id']), catalog=catalog) for e in state['entries']],
                 'playing_entry_ids': [e['id'] for e in state['entries'] if self.playing_connections[e['id']]],
                 'server_time': time.time(), 'playback_protocol': 1, 'preparation_job': self.worker.current,
                 'preparation_jobs': list(self.worker.processes),

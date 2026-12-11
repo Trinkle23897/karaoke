@@ -1424,6 +1424,9 @@ def test_sse_shares_snapshots_and_recovers_a_slow_viewer(tmp_path, monkeypatch):
             kind, first = await read(viewers[0])
             assert kind == 'event: room_patch'
             assert first['base'] == initial[0][1]['sequence']
+            current = snapshot()  # The same view returned outside SSE.
+            assert current['revision'] == initial[0][1]['revision']
+            assert (current['stream'], current['sequence']) == (first['stream'], first['sequence'])
             assert first['collections']['entries']['upsert'][0]['title'] == 'Updated'
             assert 'history' not in first['collections']
             assert calls == 2
@@ -1556,11 +1559,12 @@ def test_remote_commands_reach_only_their_display_and_never_touch_the_room(tmp_p
                 assert (await stream.next())[0] == 'room'
             assert await watcher.next() == ('remote', {'displays': []})  # Connected, but nothing reported yet.
             generation, revision = room.updates.generation, room.read()['revision']
-            hub.report(token, remote_state(playing=True))
+            hub.report(token, remote_state(playing=True, entry_status='completed'))
             kind, data = await watcher.next()
             assert kind == 'remote'
             assert [(d['id'], d['name'], d['session'], d['state']['position'], d['state']['playing'])
                     for d in data['displays']] == [(TV, 'Mac', 'tab', 12., True)]
+            assert data['displays'][0]['state']['entry_status'] == 'completed'
             selection = data['displays'][0]['state']['selection']
             hub.command(TV, remote_command(selection=selection))
             assert await display.next() == ('remote_command', dict(session='tab', through=1))

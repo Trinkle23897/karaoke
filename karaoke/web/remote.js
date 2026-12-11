@@ -333,8 +333,11 @@ export class RemoteControl {
       this.state = this.view(state);
       const queued = state?.entry_id && room.entries.find(entry => entry.id === state.entry_id);
       const known = queued || (state?.job_id && room.library?.find(song => song.job_id === state.job_id));
-      this.entry = !state?.entry_id ? null : known ? {...known, id:state.entry_id} :
-        this.entry?.id === state.entry_id ? this.entry : {id:state.entry_id, job_id:state.job_id, title:'正在播放的歌', artist:'', status:'completed', duration:0};
+      // A room update and a screen report can arrive in either order.
+      // The screen decides whether "next" skips or finishes its selection.
+      const song = known || (this.entry?.id === state?.entry_id && this.entry) ||
+        {job_id:state?.job_id, title:'正在播放的歌', artist:'', status:'completed', duration:0};
+      this.entry = state?.entry_id ? {...song, id:state.entry_id, status:state.entry_status ?? song.status} : null;
     }
     return {...room, ...this.state, current_id:this.entry?.id || null};
   }

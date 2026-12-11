@@ -1,4 +1,13 @@
-import {Player, bindSeek} from './player.js';
+import {Player, bindAimedButton, bindSeek} from './player.js';
+
+// Both a cached preview and an embed can change their offer during a press.
+// Never turn "silent" into permission to make sound or pause a new song.
+export function bindPreviewButton(button, aim, action, act) {
+  bindAimedButton(button, (event, target, intent) => {
+    if (!button.hidden && !button.disabled && target === aim() && intent === action())
+      act(intent, target, event);
+  }, aim, action);
+}
 
 // Preview shares the singing player's clock, buffering and independent tracks.
 export function mountPreview(container, song, acquireAudio, onError) {
@@ -15,7 +24,7 @@ export function mountPreview(container, song, acquireAudio, onError) {
   container.replaceChildren(video, controls);
   const entry = {...song, id:song.job_id};
   let playing = false, silent = false, singing = false, position = 0, generation = 0;
-  let mayTransfer = true, owns;
+  let mayTransfer = true, owns, target;
   function renderButtons() {
     button.textContent = playing ? '暂停' : singing ? '静音预览' : '播放';
     listen.hidden = singing ? !mayTransfer : !silent;
@@ -61,11 +70,11 @@ export function mountPreview(container, song, acquireAudio, onError) {
       if (token === generation) { pause(); onError(error); }
     }
   };
-  const audition = async transfer => {
+  const audition = async (transfer, at) => {
     const token = ++generation;
     const unlocked = player.unlock();
     unlocked.catch(() => {}); // A cancelled handoff doesn't need the result.
-    const granted = await acquireAudio(transfer);
+    const granted = await acquireAudio(transfer, at);
     if (token !== generation || !granted?.()) return;
     owns = granted;
     if (playing) pause();
@@ -80,25 +89,31 @@ export function mountPreview(container, song, acquireAudio, onError) {
   player.onError = error => { pause(); onError(error); };
   video.ontimeupdate = () => { if (silent) update(video.currentTime); };
   video.onended = () => { if (silent && video.ended) { pause(); update(0); } };
-  button.onclick = () => playing ? pause() : singing ? start(true) : audition(false);
-  listen.onclick = () => audition(singing);
+  bindPreviewButton(button, () => target, () => playing ? 'pause' : singing ? 'silent' : 'listen',
+    (action, at) => action === 'pause' ? pause() : action === 'silent' ? start(true) : audition(false, at));
+  bindPreviewButton(listen, () => target, () => singing, audition);
   const dragging = bindSeek(seek, () => entry.id, () => update(position), value => {
     const resume = playing;
     if (value >= song.duration) { pause(); update(0); return; }
     if (silent) { video.currentTime = value; update(value); return; }
     pause(); update(value);
-    if (resume) audition(false);
-  });
+    if (resume && owns()) start(false);
+  }, () => generation);
   video.poster = entry.poster || '';
   video.preload = 'none';
   update(0);
   return {
-    sync(isSinging, ownsAudio, allowTransfer = true) {
+    sync(isSinging, ownsAudio, allowTransfer, selection) {
       singing = isSinging;
+      target = selection;
       mayTransfer = allowTransfer;
       if (playing && !silent && (singing || !ownsAudio)) pause();
       renderButtons();
     },
-    close() { pause(); player.dispose(); },
+    close() {
+      button.disabled = seek.disabled = listen.disabled = true;
+      pause();
+      player.dispose();
+    },
   };
 }

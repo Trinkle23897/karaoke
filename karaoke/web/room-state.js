@@ -260,26 +260,22 @@ export class PlaybackTabs {
   }
   listen(yieldAudio) {
     if (!this.storage || this.onStorage) return;
-    const yieldIfRequested = (value, fromStorage = false) => {
+    // The notification must follow the write in the receiving tab. A
+    // separate BroadcastChannel message can arrive before the shared value.
+    this.onStorage = ({key, newValue:value}) => {
+      if (key === this.key || key === this.requestKey || key === null) this.checkRelease?.();
+      if (key !== this.requestKey || !value) return;
       let notice;
       try {
-        if (!value || value !== this.storage?.getItem(this.requestKey)) return;
+        if (value !== this.storage?.getItem(this.requestKey)) return;
         notice = JSON.parse(value);
       } catch { return; }
-      if (!notice?.target || (fromStorage && notice.broadcast && this.channel)) return;
+      if (!notice?.target) return;
       const elapsed = Date.now() - notice.at;
       if (elapsed < 0 || elapsed >= HANDOFF_MS || !this.owns()) return;
       // Validate before stopping sound. The same session may already be
       // singing a different selection, including the same song a second time.
       if (notice.target !== handoffTarget(this.record, notice.group) || yieldAudio(notice) === false) this.withdraw(value);
-    };
-    if (typeof BroadcastChannel !== 'undefined') {
-      this.channel = new BroadcastChannel(this.key);
-      this.channel.onmessage = ({data}) => yieldIfRequested(data);
-    }
-    this.onStorage = e => {
-      if (e.key === this.key || e.key === this.requestKey || e.key === null) this.checkRelease?.();
-      if (e.key === this.requestKey) yieldIfRequested(e.newValue, true);
     };
     window.addEventListener('storage', this.onStorage);
   }
@@ -292,7 +288,7 @@ export class PlaybackTabs {
     if (this.checkRelease || signal?.aborted || handoffTarget(this.read(), group) !== target) return Promise.resolve(false);
     return new Promise(resolve => {
       const retired = isRetired?.(), id = `${this.id}:${++this.sequence}`;
-      const value = JSON.stringify({id, target, group, pause, retired, at:Date.now(), broadcast:Boolean(this.channel)});
+      const value = JSON.stringify({id, target, group, pause, retired, at:Date.now()});
       this.storage.setItem(this.requestKey, value);
       const done = valid => {
         clearTimeout(timer);
@@ -318,7 +314,6 @@ export class PlaybackTabs {
       };
       const timer = setTimeout(this.checkRelease, HANDOFF_MS, true);
       signal?.addEventListener('abort', cancel, {once:true});
-      this.channel?.postMessage(value);
       this.checkRelease();
     });
   }
@@ -406,8 +401,6 @@ export class PlaybackTabs {
   }
   suspend(playback) {
     this.cancelClaim();
-    this.channel?.close();
-    this.channel = null;
     if (this.onStorage) window.removeEventListener('storage', this.onStorage);
     this.onStorage = null;
     if (!this.owns() || !this.write(playback, {release:true})) return false;

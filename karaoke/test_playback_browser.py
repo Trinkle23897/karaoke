@@ -76,14 +76,21 @@ def pages(tmp_path, media, browser):
             thread.join(timeout=10)
 
 
-def delay_handoff(peer):
-    peer.evaluate("""() => {
-      const send = BroadcastChannel.prototype.postMessage;
-      BroadcastChannel.prototype.postMessage = function(message) {
-        if (this.name !== 'karaokeBrowserPlayback') return send.call(this, message);
-        window.deliver = () => send.call(this, message);
-      };
+def delay_handoff(owner):
+    owner.evaluate("""() => {
+      function hold(event) {
+        if (event.key !== 'karaokeBrowserPlaybackRequest' || !event.newValue) return;
+        removeEventListener('storage', hold, true);
+        event.stopImmediatePropagation();
+        window.notice = new StorageEvent('storage', event);
+      }
+      addEventListener('storage', hold, true);
     }""")
+
+
+def deliver(owner):
+    owner.wait_for_function('!!window.notice', polling=20)
+    owner.evaluate('dispatchEvent(notice)')
 
 
 def playlist(page):
@@ -95,14 +102,13 @@ def playlist(page):
 def test_newer_play_or_pause_prevents_an_old_handoff(pages, button):
     owner, peer = pages
     session = owner.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).session')
-    delay_handoff(peer)
+    delay_handoff(owner)
     peer.locator(f'#{button}').click()
-    peer.wait_for_function('!!window.deliver')
     owner.bring_to_front()
     owner.locator('#play-toggle').click()
     if button == 'play-toggle':
         owner.locator('#play-toggle').click()
-    peer.evaluate('deliver()')
+    deliver(owner)
     peer.wait_for_function('!localStorage.karaokeBrowserPlaybackRequest')
     saved = owner.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback)')
     assert saved['owner'] and saved['session'] == session
@@ -121,12 +127,12 @@ def test_phone_tap_can_pause_before_a_late_next(pages, browser):
         phone.goto(owner.url + '?remote=1')
         expect(phone.locator('#screen-status')).to_have_text('正在播放')
         session = owner.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).session')
-        delay_handoff(peer)
+        delay_handoff(owner)
         peer.locator('#next-song').click()
-        peer.wait_for_function('!!window.deliver')
+        phone.bring_to_front()
         phone.locator('#play-toggle').tap()
         expect(phone.locator('#screen-status')).to_have_text('已暂停')
-        peer.evaluate('deliver()')
+        deliver(owner)
         expect(peer.locator('#next-song')).to_be_enabled()
         assert owner.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).session') == session
         assert owner.locator('#video').evaluate('video => video.paused')
@@ -203,10 +209,10 @@ def test_arrow_during_drag_cannot_seek_the_next_song(pages):
 
 def test_every_step_and_toggle_counts_during_one_handoff(pages):
     owner, peer = pages
-    delay_handoff(peer)
+    delay_handoff(owner)
     for button in ('pitch-up', 'lead-toggle', 'play-toggle'):
         peer.locator(f'#{button}').dblclick()
-    peer.evaluate('deliver()')
+    deliver(owner)
     expect(owner.locator('#pitch-value')).to_have_text('+2')
     expect(owner.locator('#lead-value')).to_have_text('0%')
     saved = peer.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).playback')
@@ -216,16 +222,15 @@ def test_every_step_and_toggle_counts_during_one_handoff(pages):
 
 def test_newer_lead_wins_without_canceling_pitch(pages):
     owner, peer = pages
-    delay_handoff(peer)
+    delay_handoff(owner)
     peer.locator('#pitch-up').click()
-    peer.wait_for_function('!!window.deliver')
     peer.locator('#lead-toggle').click()
     # Clicks in a background Chrome tab can wait for throttled animation frames.
     owner.bring_to_front()
     owner.locator('#lead-toggle').click()
     owner.locator('#lead-down').click()
     assert peer.evaluate('!!localStorage.karaokeBrowserPlaybackRequest')
-    peer.evaluate('deliver()')
+    deliver(owner)
     expect(owner.locator('#pitch-value')).to_have_text('+1')
     expect(peer.locator('#lead-value')).to_have_text('95%')
 
@@ -234,12 +239,11 @@ def test_pause_after_next_during_handoff_stops_before_output(pages):
     owner, peer = pages
     owner.locator('#play-toggle').click()
     owner.wait_for_function('JSON.parse(localStorage.karaokeBrowserPlayback).playback.played_at')
-    delay_handoff(peer)
+    delay_handoff(owner)
     peer.locator('#next-song').click()
-    peer.wait_for_function('!!window.deliver')
     peer.locator('#pitch-up').click()
     peer.locator('#play-toggle').click()
-    peer.evaluate('deliver()')
+    deliver(owner)
     expect(peer.locator('#now-title')).to_have_text('B')
     expect(peer.locator('#next-song')).to_be_enabled()
     expect(peer.locator('#pitch-value')).to_have_text('原调')

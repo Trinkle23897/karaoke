@@ -360,12 +360,12 @@ test('closing a preview withdraws its notice without silencing the owner or canc
   t.after(()=>{owner.suspend({}); peer.suspend({}); globalThis.window=original;});
   await owner.acquire();
   owner.listen(()=>owner.write({position:37},{release:true}));
-  // A browser without BroadcastChannel sends the notice by storage event.
+  peer.listen(()=>assert.fail('peer cannot release the original tab'));
   const request=async signal=>{
     const pending=peer.acquire({signal});
     await settled();
     const value=owner.storage.getItem(owner.requestKey);
-    return {pending, deliver:()=>globalThis.window.dispatchEvent(Object.assign(new Event('storage'),{key:owner.requestKey,newValue:value}))};
+    return {pending, deliver:()=>owner.onStorage({key:owner.requestKey,newValue:value})};
   };
   const preview=new AbortController();
   const canceled=await request(preview.signal);

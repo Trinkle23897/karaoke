@@ -125,8 +125,20 @@ async function acceptHandoff(batch, previous) {
   // commit or roll back before asking for another one.
   if (previous) await previous;
   if (handoff !== batch) return;
-  const claimed = tabs.owns(tabView.session) || await claimPlayback({batch});
-  if (handoff !== batch) return;
+  let claimed = tabs.owns(tabView.session);
+  if (!claimed) {
+    // A newer mixer edit can expire the first gesture while an independent
+    // one still warrants a transfer. Never retry a refused or failed grant.
+    for (const gesture of batch.commands) {
+      claimed = await claimPlayback({batch, gesture});
+      if (handoff !== batch) return;
+      if (claimed !== null) break;
+      followPlayback();
+      if (batch.target !== aim()) break;
+    }
+    if (claimed === null)
+      toast(batch.selection !== playback.selectionKey ? '歌曲已切换，请重新操作' : '播放状态已变化，请重新操作');
+  }
   handoff = null;
   if (claimed && batch.selection === playback.selectionKey) {
     // Compare revisions once. If this batch itself changes songs, carry
@@ -765,10 +777,14 @@ async function claimAudition(signal, prompt, allowed) {
   } catch { /* Stay silent if the previous audition couldn't release output. */ }
   return false;
 }
-async function acquirePreviewAudio(transfer, target, prompt = true) {
-  const {signal} = previewAbort;
+async function acquirePreviewAudio(transfer, target, {signal = previewAbort.signal, prompt = true, unlocked}) {
+  // Don't pause a song before sound is usable, or displace an audition
+  // granted to another tab while this one was waiting.
+  const session = audition.read().session;
+  const pending = () => !signal.aborted && session === audition.read().session;
+  if (unlocked) await unlocked;
   const current = sharedSong();
-  if (signal.aborted || target !== current.target || transfer !== current.singing) return null;
+  if (!pending() || target !== current.target || transfer !== current.singing) return null;
   if (transfer) {
     if (remote || target !== aim()) return null;
     const paused = tabs.owns() ? localCommand('pause', {}, true) && aim() :
@@ -781,7 +797,7 @@ async function acquirePreviewAudio(transfer, target, prompt = true) {
   }
   const allowed = () => {
     const song = sharedSong();
-    return !signal.aborted && !song.singing && target === song.target;
+    return pending() && !song.singing && target === song.target;
   };
   if (!await claimAudition(signal, prompt, allowed)) {
     if (allowed()) toast('请先关闭其他页面的试听，再试一次');
@@ -803,8 +819,8 @@ function previewVideo(song) {
   const cached = libraryBySource.get(queueKey(song));
   if (cached?.status === 'completed' && cached.job_id) {
     cachedPreview = mountPreview($('preview-player'), cached, acquirePreviewAudio, error => {
-      $('preview-error').textContent = error.message;
-      $('preview-error').hidden = false;
+      $('preview-error').textContent = error?.message || '';
+      $('preview-error').hidden = !error;
     });
   }
   syncPreview();
@@ -837,7 +853,7 @@ function syncPreview() {
       container.replaceChildren(button);
       bindPreviewButton(button, () => button.target, () => button.transfer, async (transfer, at, event) => {
         if (!button.isConnected) return;
-        const active = await acquirePreviewAudio(transfer, at, event.isTrusted);
+        const active = await acquirePreviewAudio(transfer, at, {prompt:event.isTrusted});
         if (active?.()) syncPreview();
       });
     }
@@ -1685,18 +1701,18 @@ async function catchUpRoom() {
   toast('正在同步歌单，请稍后再试');
   return false;
 }
-async function claimPlayback({restore = false, idle = false, batch}) {
-  const {extra, group} = batch?.commands[0] || {};
+// null means only the requested target expired.
+async function claimPlayback({restore = false, idle = false, batch, gesture}) {
+  const {extra, group} = gesture || {};
   const target = extra?.target;
   const selection = playback.selectionKey, grant = handoffTarget(tabView, group);
-  const stale = () => { toast(selection !== playback.selectionKey ? '歌曲已切换，请重新操作' : '播放状态已变化，请重新操作'); return false; };
   // Synchronize before interrupting the other tab. Its final handoff may
   // include newer room changes too, so check both sides of the transfer.
   const otherStream = tabView.owner && playback.cursor.stream && playback.cursor.stream !== events.instance;
   if (target && (otherStream || playback.needsRoom(events.room)) && !await catchUpRoom()) return false;
   try {
     if (batch && handoff !== batch) return false;
-    if (target && (target !== aim(group) || (tabView.owner && target !== grant))) return stale();
+    if (target && (target !== aim(group) || (tabView.owner && target !== grant))) return null;
     const preselection = idle || !tabView.owner ? () => playback.save() : null;
     // A selection can change after the old page releases and before the
     // database grants ownership. Never overwrite that view with the old one.
@@ -1704,7 +1720,7 @@ async function claimPlayback({restore = false, idle = false, batch}) {
     const claimed = await tabs.acquire({restore, preselection, group, target:grant, isRetired, allowed});
     if (batch && handoff !== batch) return false;
     if (!claimed) {
-      if (target && (!allowed() || grant !== handoffTarget(tabs.read(), group))) return stale();
+      if (target && (!allowed() || grant !== handoffTarget(tabs.read(), group))) return null;
       if (target && events.room) toast('未能接管，请在原播放页操作');
       return false;
     }
@@ -1727,7 +1743,7 @@ async function claimPlayback({restore = false, idle = false, batch}) {
     }
     if (target && selection !== playback.selectionKey) {
       refreshPlayback(true);
-      return stale();
+      return null;
     }
     return true;
   } catch {

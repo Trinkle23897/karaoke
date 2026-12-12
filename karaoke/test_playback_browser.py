@@ -276,19 +276,34 @@ def test_handoff_before_first_output_keeps_the_ready_song(pages):
     assert playlist(peer) == (list('ABC'), [])
 
 
-def test_newer_lead_wins_without_canceling_pitch(pages):
+@pytest.mark.parametrize('buttons', [
+    ('pitch-up', 'lead-toggle'), ('lead-toggle', 'pitch-up'), ('lead-toggle', 'play-toggle'),
+])
+def test_newer_lead_only_expires_lead_gestures(pages, buttons):
     owner, peer = pages
-    delay_handoff(owner)
-    peer.locator('#pitch-up').click()
-    peer.locator('#lead-toggle').click()
-    # Clicks in a background Chrome tab can wait for throttled animation frames.
-    owner.bring_to_front()
     owner.locator('#lead-toggle').click()
+    owner.locator('#play-toggle').click()
+    owner.wait_for_function('document.querySelector("#video").currentTime > .1')
+    expect(peer.locator('#lead-value')).to_have_text('100%')
+    delay_handoff(owner)
+    # Clicks in a background Chrome tab can wait for throttled animation frames.
+    peer.bring_to_front()
+    for button in buttons:
+        peer.locator(f'#{button}').click()
+    owner.wait_for_function('!!window.notice', polling=20)
+    owner.bring_to_front()
     owner.locator('#lead-down').click()
-    assert peer.evaluate('!!localStorage.karaokeBrowserPlaybackRequest')
     deliver(owner)
-    expect(owner.locator('#pitch-value')).to_have_text('+1')
+    if 'pitch-up' in buttons:
+        expect(owner.locator('#pitch-value')).to_have_text('+1')
+        peer.bring_to_front()
+        peer.wait_for_function('!document.querySelector("#video").paused')
+    else:
+        owner.wait_for_function('!JSON.parse(localStorage.karaokeBrowserPlayback).playback.playing')
+        assert peer.locator('#video').evaluate('v => v.paused')
     expect(peer.locator('#lead-value')).to_have_text('95%')
+    assert owner.locator('#video').evaluate('v => v.paused')
+    assert playlist(peer) == (list('ABC'), [])
 
 
 def test_pause_after_next_during_handoff_stops_before_output(pages):
@@ -321,3 +336,82 @@ def test_preview_can_pause_a_removed_performance(pages, other_tab):
     expect(owner.locator('#now-title')).to_have_text('B')
     assert owner.locator('#video').evaluate('video => video.paused')
     assert playlist(owner) == (list('BC'), ['A'])
+
+
+DELAY_SOUND = """() => {
+    const resume = AudioContext.prototype.resume;
+    AudioContext.prototype.resume = function() {
+        return resume.call(this).then(() => new Promise(r => window.finishGrant = r));
+    };
+}"""
+
+
+@pytest.mark.parametrize('waiting', ['sound', 'grant'])
+def test_seeking_during_preview_start_keeps_sound_and_position(pages, waiting):
+    _, peer = pages
+    peer.locator('[data-entry="C"] .entry-title button').click()
+    peer.evaluate("""() => {
+        const start = AudioBufferSourceNode.prototype.start;
+        AudioBufferSourceNode.prototype.start = function(...args) {
+            start.apply(this, args);
+            window.audioStarted = true;
+        };
+    }""")
+    peer.evaluate(DELAY_GRANT if waiting == 'grant' else DELAY_SOUND)
+    button = peer.locator('.preview-controls button').first
+    button.click()
+    peer.wait_for_function('!!window.finishGrant')
+    if waiting == 'sound':
+        expect(button).to_have_text('暂停')
+    peer.get_by_role('slider', name='预览进度').fill('40')
+    assert not peer.locator('#preview-player video').evaluate('v => v.hasAttribute("src")')
+    peer.evaluate('finishGrant()')
+    peer.wait_for_function('window.audioStarted && document.querySelector("#preview-player video").currentTime > 40.1')
+    assert playlist(peer) == (list('ABC'), [])
+
+
+def test_late_audio_permission_cannot_stop_a_newer_preview(pages):
+    owner, peer = pages
+    owner.locator('[data-entry="B"] .entry-title button').click()
+    owner.evaluate(DELAY_SOUND)
+    button = owner.locator('.preview-controls button').first
+    button.click()
+    owner.wait_for_function('!!window.finishGrant')
+    expect(button).to_have_text('暂停')
+    peer.bring_to_front()
+    peer.locator('[data-entry="C"] .entry-title button').click()
+    peer.locator('.preview-controls button').first.click()
+    peer.wait_for_function('document.querySelector("#preview-player video").currentTime > .1')
+    owner.evaluate('finishGrant()')
+    expect(button).to_have_text('播放')
+    assert owner.locator('#preview-player video').evaluate('v => v.paused')
+    assert not peer.locator('#preview-player video').evaluate('v => v.paused')
+
+
+def test_canceling_a_pending_preview_does_not_stop_the_song(pages):
+    owner, peer = pages
+    owner.locator('#play-toggle').click()
+    owner.wait_for_function('document.querySelector("#video").currentTime > .1')
+    peer.bring_to_front()
+    peer.locator('[data-entry="C"] .entry-title button').click()
+    delay_handoff(owner)
+    peer.get_by_role('button', name='暂停演唱并试听').click()
+    owner.wait_for_function('!!window.notice', polling=20)
+    peer.get_by_role('slider', name='预览进度').press('End')
+    deliver(owner)
+    assert owner.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).playback.playing')
+    assert peer.locator('#preview-player video').evaluate('v => v.paused')
+    expect(peer.locator('.preview-controls time')).to_have_text('0:00')
+    assert playlist(owner) == (list('ABC'), [])
+
+
+def test_successful_preview_retry_clears_the_error(pages):
+    _, page = pages
+    page.locator('[data-entry="C"] .entry-title button').click()
+    page.route('**/playback?*', lambda route: route.fulfill(status=404), times=1)
+    button = page.locator('.preview-controls button').first
+    button.click()
+    expect(page.locator('#preview-error')).to_be_visible()
+    button.click()
+    page.wait_for_function('document.querySelector("#preview-player video").currentTime > .1')
+    expect(page.locator('#preview-error')).to_be_hidden()

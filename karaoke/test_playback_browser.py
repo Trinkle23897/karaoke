@@ -64,6 +64,15 @@ def pages(tmp_path, media, browser):
                 errors = []
                 context.on('weberror', lambda error: errors.append(error.error))
                 owner, peer = context.new_page(), context.new_page()
+                # Install before the app. Window listeners can run in registration order.
+                owner.add_init_script("""
+                  addEventListener('storage', e => {
+                    if (!window.holdNotice || e.key !== 'karaokeBrowserPlaybackRequest' || !e.newValue) return;
+                    e.stopImmediatePropagation();
+                    window.holdNotice = false;
+                    window.notice = new StorageEvent('storage', e);
+                  });
+                """)
                 for page in (owner, peer):
                     page.goto('/')
                     page.locator('button[data-view="player"]').click()
@@ -77,15 +86,7 @@ def pages(tmp_path, media, browser):
 
 
 def delay_handoff(owner):
-    owner.evaluate("""() => {
-      function hold(event) {
-        if (event.key !== 'karaokeBrowserPlaybackRequest' || !event.newValue) return;
-        removeEventListener('storage', hold, true);
-        event.stopImmediatePropagation();
-        window.notice = new StorageEvent('storage', event);
-      }
-      addEventListener('storage', hold, true);
-    }""")
+    owner.evaluate('window.holdNotice = true')
 
 
 def deliver(owner):
@@ -132,6 +133,7 @@ def test_phone_tap_can_pause_before_a_late_next(pages, browser):
         phone.bring_to_front()
         phone.locator('#play-toggle').tap()
         expect(phone.locator('#screen-status')).to_have_text('已暂停')
+        owner.wait_for_function('!JSON.parse(localStorage.karaokeBrowserPlayback).playback.playing', polling=20)
         deliver(owner)
         expect(peer.locator('#next-song')).to_be_enabled()
         assert owner.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).session') == session

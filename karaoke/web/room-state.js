@@ -347,7 +347,7 @@ export class PlaybackTabs {
     } else if (current.owner === this.id) return Promise.resolve(true);
 
     const cancel = () => { if (this.claiming === pending) this.cancelClaim(); };
-    const pending = Promise.resolve().then(async () => {
+    const pending = Promise.resolve(this.rollback).then(async () => {
       const active = () => pending === this.claiming && allowed() && handoffTarget(this.read(), group) === target;
       if (!active()) return false;
       let abandoned = false;
@@ -410,16 +410,21 @@ export class PlaybackTabs {
     return this.claiming = pending;
   }
   cancelClaim() {
+    // A cancelled claim can still hold a committed IndexedDB reservation.
+    // Wait for its rollback before comparing a new grant with shared storage.
+    if (this.claiming) this.rollback = this.claiming.catch(() => {});
     this.claiming = null;
     this.checkRelease?.(true);
   }
   suspend(playback) {
     this.cancelClaim();
+    const owned = this.owns();
+    // If the write failed, other tabs still see an owner. Stay reachable.
+    if (owned && !this.write(playback, {release:true})) return false;
     if (this.onStorage) window.removeEventListener('storage', this.onStorage);
     this.onStorage = null;
-    if (!this.owns() || !this.write(playback, {release:true})) return false;
-    this.suspendedSession = this.record.session;
-    return true;
+    if (owned) this.suspendedSession = this.record.session;
+    return owned;
   }
 }
 

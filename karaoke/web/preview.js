@@ -10,7 +10,7 @@ export function bindPreviewButton(button, aim, action, act) {
 }
 
 // Preview shares the singing player's clock, buffering and independent tracks.
-export function mountPreview(container, song, acquireAudio, onError) {
+export function mountPreview(container, song, aim, acquireAudio, onError) {
   const video = document.createElement('video');
   const controls = document.createElement('div');
   controls.className = 'preview-controls';
@@ -24,7 +24,7 @@ export function mountPreview(container, song, acquireAudio, onError) {
   container.replaceChildren(video, controls);
   const entry = {...song, id:song.job_id};
   let silent = false, singing = false, position = 0, generation = 0;
-  let mayTransfer = true, audio, owns, target;
+  let mayTransfer = true, audio, owns;
   const action = () => audio || silent ? 'pause' : singing ? 'silent' : 'listen';
   function renderButtons() {
     button.textContent = {pause:'暂停', silent:'静音预览', listen:'播放'}[action()];
@@ -42,10 +42,10 @@ export function mountPreview(container, song, acquireAudio, onError) {
     generation++;
     if (silent || owns) update(silent ? video.currentTime : player.position() ?? position);
     if (position >= song.duration) update(0);
+    player.suspend();
     audio?.abort();
     audio = owns = null;
     silent = false;
-    player.suspend();
     renderButtons();
   };
   const player = new Player(video, update, () => { pause(); update(0); });
@@ -86,7 +86,7 @@ export function mountPreview(container, song, acquireAudio, onError) {
     } catch (error) {
       if (!signal.aborted) onError(error);
     } finally {
-      if (!signal.aborted && !owns) { audio = null; renderButtons(); }
+      if (!signal.aborted && !owns) { audio.abort(); audio = null; renderButtons(); }
     }
   };
   const seekTo = value => {
@@ -99,17 +99,16 @@ export function mountPreview(container, song, acquireAudio, onError) {
   player.onError = error => { pause(); onError(error); };
   video.ontimeupdate = () => { if (silent) update(video.currentTime); };
   video.onended = () => { if (silent && video.ended) { pause(); update(0); } };
-  bindPreviewButton(button, () => audio || target, action,
+  bindPreviewButton(button, () => audio || (silent ? generation : aim()), action,
     (intent, at) => intent === 'pause' ? pause() : intent === 'silent' ? start(true) : audition(false, at));
-  bindPreviewButton(listen, () => target, () => singing, audition);
+  bindPreviewButton(listen, aim, () => singing, audition);
   const dragging = bindSeek(seek, () => entry.id, () => update(position), seekTo, () => audio || generation);
   video.poster = entry.poster || '';
   video.preload = 'none';
   update(0);
   return {
-    sync(isSinging, ownsAudio, allowTransfer, selection) {
+    sync(isSinging, ownsAudio, allowTransfer) {
       singing = isSinging;
-      target = selection;
       mayTransfer = allowTransfer;
       if (owns && (singing || !ownsAudio)) pause();
       renderButtons();

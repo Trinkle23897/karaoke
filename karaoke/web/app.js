@@ -753,6 +753,7 @@ let cachedPreview = null, previewAbort;
 // Audition only lends this browser's audio output. In particular a remote
 // never writes the performance, enables the display or takes its controls.
 const audition = new PlaybackTabs(browserStorage('localStorage'), pageId, null, {key:'karaokeAudition'});
+const previewTarget = (song = sharedSong().target, session = audition.read().session) => `${session}/${song}`;
 function sharedSong() {
   try {
     const record = tabs ? tabs.read() : JSON.parse(localStorage.getItem(playbackKey));
@@ -761,10 +762,9 @@ function sharedSong() {
   } catch { return {singing:true}; }
 }
 function releaseAudition() {
-  const {singing, target} = sharedSong();
-  cachedPreview?.sync(singing, false, !remote, target);
+  cachedPreview?.sync(sharedSong().singing, false, !remote);
   $('preview-player').querySelector('iframe')?.remove();
-  return audition.suspend({});
+  return !audition.owns() || audition.suspend({});
 }
 async function claimAudition(signal, prompt, allowed) {
   audition.listen(() => {
@@ -777,14 +777,19 @@ async function claimAudition(signal, prompt, allowed) {
   } catch { /* Stay silent if the previous audition couldn't release output. */ }
   return false;
 }
-async function acquirePreviewAudio(transfer, target, {signal = previewAbort.signal, prompt = true, unlocked}) {
+async function acquirePreviewAudio(transfer, at, {signal = previewAbort.signal, prompt = true, unlocked}) {
   // Don't pause a song before sound is usable, or displace an audition
   // granted to another tab while this one was waiting.
-  const session = audition.read().session;
-  const pending = () => !signal.aborted && session === audition.read().session;
   if (unlocked) await unlocked;
+  const session = audition.read().session;
   const current = sharedSong();
-  if (!pending() || target !== current.target || transfer !== current.singing) return null;
+  let target = current.target;
+  if (signal.aborted || at !== previewTarget(target, session) || transfer !== current.singing) return null;
+  // A failed release can leave this tab listed after output stopped.
+  if (audition.owns() && !audition.suspend({})) {
+    toast('无法保存试听状态，请检查浏览器存储后重试');
+    return null;
+  }
   if (transfer) {
     if (remote || target !== aim()) return null;
     const paused = tabs.owns() ? localCommand('pause', {}, true) && aim() :
@@ -797,13 +802,16 @@ async function acquirePreviewAudio(transfer, target, {signal = previewAbort.sign
   }
   const allowed = () => {
     const song = sharedSong();
-    return pending() && !song.singing && target === song.target;
+    return !signal.aborted && session === audition.read().session && !song.singing && target === song.target;
   };
   if (!await claimAudition(signal, prompt, allowed)) {
     if (allowed()) toast('请先关闭其他页面的试听，再试一次');
     return null;
   }
   const grant = audition.record.session;
+  // Stop output before releasing this grant. Resuming even the same preview
+  // must get a new session so an older request cannot displace it.
+  signal.onabort = () => { if (audition.owns(grant)) audition.suspend({}); };
   return () => !signal.aborted && audition.owns(grant) && !sharedSong().singing;
 }
 
@@ -818,7 +826,7 @@ function previewVideo(song) {
   $('preview-error').hidden = true;
   const cached = libraryBySource.get(queueKey(song));
   if (cached?.status === 'completed' && cached.job_id) {
-    cachedPreview = mountPreview($('preview-player'), cached, acquirePreviewAudio, error => {
+    cachedPreview = mountPreview($('preview-player'), cached, previewTarget, acquirePreviewAudio, error => {
       $('preview-error').textContent = error?.message || '';
       $('preview-error').hidden = !error;
     });
@@ -832,10 +840,10 @@ function previewVideo(song) {
 
 function syncPreview() {
   if (!previewSong) return;
-  const {singing, target} = sharedSong();
+  const {singing} = sharedSong();
   if (singing && audition.owns()) releaseAudition();
   const owns = audition.owns();
-  if (cachedPreview) return cachedPreview.sync(singing, owns, !remote, target);
+  if (cachedPreview) return cachedPreview.sync(singing, owns, !remote);
   const container = $('preview-player');
   const source = previewURL(previewSong, location.origin);
   if (!source) {
@@ -845,41 +853,36 @@ function syncPreview() {
   }
   // An embedded player controls its own audio. Mount it only in the tab
   // that can sound, and remove it as soon as another tab takes over.
-  if (singing || !owns) {
-    let button = container.querySelector('button');
-    if (!button) {
-      button = document.createElement('button');
-      button.className = 'primary';
-      container.replaceChildren(button);
-      bindPreviewButton(button, () => button.target, () => button.transfer, async (transfer, at, event) => {
-        if (!button.isConnected) return;
-        const active = await acquirePreviewAudio(transfer, at, {prompt:event.isTrusted});
-        if (active?.()) syncPreview();
-      });
-    }
-    button.target = target;
-    button.transfer = singing;
-    button.disabled = singing && Boolean(remote);
-    button.textContent = button.disabled ? '此浏览器正在演唱' : singing ? '暂停演唱并试听' : '打开预览';
-    return;
+  if (owns && !singing && container.querySelector('iframe')) return;
+  let button = container.querySelector('button');
+  if (!button) {
+    button = document.createElement('button');
+    button.className = 'primary';
+    container.replaceChildren(button);
+    bindPreviewButton(button, previewTarget, () => button.transfer, async (transfer, at, event) => {
+      if (!button.isConnected) return;
+      const active = await acquirePreviewAudio(transfer, at, {prompt:event.isTrusted});
+      if (!active?.() || !button.isConnected) return;
+      const iframe = document.createElement('iframe');
+      iframe.src = source;
+      iframe.title = previewSong.title;
+      iframe.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
+      iframe.allowFullscreen = true;
+      iframe.referrerPolicy = 'strict-origin-when-cross-origin';
+      container.replaceChildren(iframe);
+    });
   }
-  if (container.querySelector('iframe')) return;
-  const iframe = document.createElement('iframe');
-  iframe.src = source;
-  iframe.title = previewSong.title;
-  iframe.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
-  iframe.allowFullscreen = true;
-  iframe.referrerPolicy = 'strict-origin-when-cross-origin';
-  container.replaceChildren(iframe);
+  button.transfer = singing;
+  button.disabled = singing && Boolean(remote);
+  button.textContent = button.disabled ? '此浏览器正在演唱' : singing ? '暂停演唱并试听' : '打开预览';
 }
 
 function closePreview() {
   if (!previewSong) return;
-  previewAbort.abort();
   cachedPreview?.close();
   cachedPreview = previewSong = null;
   $('preview-player').replaceChildren();
-  if (!audition.claiming) audition.suspend({});
+  previewAbort.abort();
   $('video-preview').close();
 }
 

@@ -215,16 +215,21 @@ test('losing only the shared playback record requires explicit recovery and stop
   assert.equal(first.write({playing:true}),false);
 });
 
-test('a grant still being committed cannot play or overwrite the final position on pagehide', async () => {
-  const tab=browserTabs(), first=tab('first'), second=tab('second');
-  await first.acquire(); first.suspend({position:52});
-  const grant=second.grant;
+function holdGrant(tab) {
+  const grant=tab.grant;
   let commit;
-  second.grant=claim => {
-    second.grant=grant;
+  tab.grant=claim => {
+    tab.grant=grant;
     const granted=grant(claim);
     return new Promise(resolve=>{ commit=()=>resolve(granted); });
   };
+  return ()=>commit();
+}
+
+test('a grant still being committed cannot play or overwrite the final position on pagehide', async () => {
+  const tab=browserTabs(), first=tab('first'), second=tab('second');
+  await first.acquire(); first.suspend({position:52});
+  const commit=holdGrant(second);
   const waiting=second.acquire();
   await settled();
   assert.equal(second.owns(),false);
@@ -252,6 +257,20 @@ test('an audition cannot keep a reservation if the screen resumes before it comm
   assert.equal(screen.owns(),true);
   screen.write({playing:false});
   assert.equal(await listen(),true);
+});
+
+test('a new audition can start while a cancelled grant is rolling back', async () => {
+  const tab=browserTabs(), preview=tab('preview',null,'karaokeAudition');
+  const commit=holdGrant(preview), first=new AbortController();
+  const pending=preview.acquire({signal:first.signal});
+  await settled();
+  first.abort();
+  const retry=preview.acquire({prompt:false});
+  await settled();
+  assert.equal(preview.owns(),false);
+  commit();
+  assert.deepEqual(await Promise.all([pending,retry]),[false,true]);
+  assert.equal(preview.owns(),true);
 });
 
 test('leaving while a claim is waiting cancels it, and an unanswered request cannot claim by timeout alone', async t => {

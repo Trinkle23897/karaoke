@@ -370,22 +370,72 @@ def test_seeking_during_preview_start_keeps_sound_and_position(pages, waiting):
     assert playlist(peer) == (list('ABC'), [])
 
 
-def test_late_audio_permission_cannot_stop_a_newer_preview(pages):
+@pytest.mark.parametrize('when', ['held', 'permission', 'resumed'])
+def test_old_listen_cannot_stop_a_newer_preview(pages, when):
     owner, peer = pages
-    owner.locator('[data-entry="B"] .entry-title button').click()
-    owner.evaluate(DELAY_SOUND)
-    button = owner.locator('.preview-controls button').first
-    button.click()
-    owner.wait_for_function('!!window.finishGrant')
-    expect(button).to_have_text('暂停')
-    peer.bring_to_front()
     peer.locator('[data-entry="C"] .entry-title button').click()
-    peer.locator('.preview-controls button').first.click()
-    peer.wait_for_function('document.querySelector("#preview-player video").currentTime > .1')
-    owner.evaluate('finishGrant()')
+    listen = peer.locator('.preview-controls button').first
+    if when == 'resumed':
+        listen.click()
+        peer.wait_for_function('document.querySelector("#preview-player video").currentTime > .1')
+        listen.click()
+    owner.bring_to_front()
+    owner.locator('[data-entry="B"] .entry-title button').click()
+    button = owner.locator('.preview-controls button').first
+    if when == 'held':
+        button.hover(position=dict(x=8, y=5))
+        owner.mouse.down()
+    else:
+        owner.evaluate(DELAY_SOUND)
+        button.click()
+        owner.wait_for_function('!!window.finishGrant')
+        expect(button).to_have_text('暂停')
+    position = float(peer.get_by_role('slider', name='预览进度').input_value())
+    if when == 'held':
+        # Keep the mouse down on the first page while the second starts.
+        listen.evaluate('b => b.click()')
+    else:
+        peer.bring_to_front()
+        listen.click()
+    peer.wait_for_function('at => document.querySelector("#preview-player video").currentTime > at + .2',
+                           arg=position, polling=20)
+    if when == 'held':
+        owner.mouse.up()
+    else:
+        owner.evaluate('finishGrant()')
     expect(button).to_have_text('播放')
     assert owner.locator('#preview-player video').evaluate('v => v.paused')
     assert not peer.locator('#preview-player video').evaluate('v => v.paused')
+
+
+@pytest.mark.parametrize('same_page', [False, True])
+def test_preview_can_restart_after_a_rejected_release(pages, same_page):
+    first, peer = pages
+    first.locator('[data-entry="B"] .entry-title button').click()
+    button = first.locator('.preview-controls button').first
+    button.click()
+    first.wait_for_function('document.querySelector("#preview-player video").currentTime > .1')
+    session = first.evaluate('JSON.parse(localStorage.karaokeAudition).session')
+    first.evaluate("""() => {
+        const write = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(key, value) {
+            if (key === 'karaokeAudition' && !JSON.parse(value).owner) {
+                Storage.prototype.setItem = write;
+                throw new Error('storage unavailable');
+            }
+            return write.call(this, key, value);
+        };
+    }""")
+    button.click()
+    assert first.locator('#preview-player video').evaluate('v => v.paused')
+    page = first if same_page else peer
+    if not same_page:
+        peer.bring_to_front()
+        peer.locator('[data-entry="C"] .entry-title button').click()
+    position = float(page.get_by_role('slider', name='预览进度').input_value())
+    page.locator('.preview-controls button').first.click()
+    page.wait_for_function('at => document.querySelector("#preview-player video").currentTime > at + .2', arg=position)
+    assert page.evaluate('JSON.parse(localStorage.karaokeAudition).session') != session
 
 
 def test_canceling_a_pending_preview_does_not_stop_the_song(pages):
@@ -412,6 +462,9 @@ def test_successful_preview_retry_clears_the_error(pages):
     button = page.locator('.preview-controls button').first
     button.click()
     expect(page.locator('#preview-error')).to_be_visible()
+    assert not page.evaluate('JSON.parse(localStorage.karaokeAudition).owner')
     button.click()
     page.wait_for_function('document.querySelector("#preview-player video").currentTime > .1')
     expect(page.locator('#preview-error')).to_be_hidden()
+    page.get_by_role('slider', name='预览进度').press('End')
+    assert not page.evaluate('JSON.parse(localStorage.karaokeAudition).owner')

@@ -674,11 +674,13 @@ test('releasing a progress drag after the song ends cannot seek the next entry f
   assert.equal(local.reconcile({entries}).current_id,'two');
   slider.onblur();
   slider.value = '.1'; slider.oninput(); slider.onchange(); // Key while still dragging.
-  slider.value = '98'; slider.oninput(); slider.onpointerup(); slider.onchange();
+  slider.value = '98'; slider.oninput(); slider.onpointerup();
+  // A range reset to its original value need not fire change on release.
   assert.equal(local.position(),0);
   assert.equal(slider.value,'0');
   const first=target();
-  slider.value = '12'; slider.oninput(); slider.onchange(); // Keyboard seek on the new song.
+  slider.onkeydown?.({key:'ArrowRight'});
+  slider.value = '12'; slider.oninput(); slider.onchange();
   assert.equal(local.position(),12);
   slider.onpointerdown(); slider.value = '36'; slider.oninput(); slider.onpointercancel();
   assert.equal(slider.value,'12');

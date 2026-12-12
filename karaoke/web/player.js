@@ -63,6 +63,8 @@ export function bindSeek(input, currentId, refresh, commit, aim = () => undefine
   const cancel = () => { gesture = null; refresh(); };
   const grab = () => ({id:currentId(), aim:aim()});
   input.onpointerdown = () => { gesture = pointer = grab(); };
+  // Release can omit change. The next key needn't wait for the cleanup timer.
+  input.onkeydown = () => { if (!pointer) gesture = null; };
   input.oninput = () => {
     // A blur or a keyboard change can finish an input while the thumb is
     // still held. Further movement still belongs to the original press.

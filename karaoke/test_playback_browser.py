@@ -98,6 +98,7 @@ def test_newer_play_or_pause_prevents_an_old_handoff(pages, button):
     delay_handoff(peer)
     peer.locator(f'#{button}').click()
     peer.wait_for_function('!!window.deliver')
+    owner.bring_to_front()
     owner.locator('#play-toggle').click()
     if button == 'play-toggle':
         owner.locator('#play-toggle').click()
@@ -219,8 +220,11 @@ def test_newer_lead_wins_without_canceling_pitch(pages):
     peer.locator('#pitch-up').click()
     peer.wait_for_function('!!window.deliver')
     peer.locator('#lead-toggle').click()
+    # Clicks in a background Chrome tab can wait for throttled animation frames.
+    owner.bring_to_front()
     owner.locator('#lead-toggle').click()
     owner.locator('#lead-down').click()
+    assert peer.evaluate('!!localStorage.karaokeBrowserPlaybackRequest')
     peer.evaluate('deliver()')
     expect(owner.locator('#pitch-value')).to_have_text('+1')
     expect(peer.locator('#lead-value')).to_have_text('95%')

@@ -1,0 +1,259 @@
+"""Exercise the playback controls against a private room with silent media."""
+
+import hashlib
+import socket
+import subprocess
+import sys
+from threading import Thread
+
+import pytest
+import uvicorn
+from playwright.sync_api import expect, sync_playwright
+
+from karaoke.api import create_app
+from karaoke.job_schema import JobRequest
+
+
+@pytest.fixture(scope='module')
+def browser():
+    with sync_playwright() as pw:
+        # Both browsers can play the H.264 MV.
+        engine = pw.webkit.launch() if sys.platform == 'darwin' else pw.chromium.launch(channel='chrome')
+        with engine as instance:
+            yield instance
+
+
+@pytest.fixture(scope='module')
+def media(tmp_path_factory):
+    root = tmp_path_factory.mktemp('silence')
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error',
+                    '-f', 'lavfi', '-i', 'color=s=64x64:r=8',
+                    '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
+                    '-t', '60', '-c:v', 'libx264', '-c:a', 'aac', str(root/'mv.mp4'),
+                    '-t', '60', str(root/'silence.flac')], check=True)
+    (root/'cues.json').write_text('[{"text":"Hi","start":2,"end":3}]')
+    return dict(mv=root/'mv.mp4', subtitles=root/'cues.json',
+                accompaniment=root/'silence.flac', lead_vocals=root/'silence.flac')
+
+
+@pytest.fixture
+def pages(tmp_path, media, browser):
+    app = create_app(tmp_path, version='test', worker_command=lambda _: pytest.fail('unexpected preparation'))
+    store, room = app.state.store, app.state.room
+    state = room.read()
+    for title in 'ABC':
+        job, _ = store.create(JobRequest(url=f'https://youtu.be/Test000000{title}', title=title), 'test')
+        artifacts = {}
+        for key, path in media.items():
+            data = path.read_bytes()
+            (store.root/job['id']/path.name).write_bytes(data)
+            artifacts[key] = dict(path=path.name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        result = dict(artifacts=artifacts, duration_seconds=60, shared_preview_gain=1, title=title)
+        store.update(job['id'], status='completed', result=result)
+        state['entries'].append(dict(id=title, job_id=job['id']))
+    room.save(state)
+
+    with socket.create_server(('127.0.0.1', 0)) as sock:
+        url = f'http://127.0.0.1:{sock.getsockname()[1]}'
+        server = uvicorn.Server(uvicorn.Config(app, log_level='warning', timeout_graceful_shutdown=2, ws='none'))
+        thread = Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+        thread.start()
+        try:
+            with browser.new_context(base_url=url) as context:
+                context.set_default_timeout(8000)
+                errors = []
+                context.on('weberror', lambda error: errors.append(error.error))
+                owner, peer = context.new_page(), context.new_page()
+                for page in (owner, peer):
+                    page.goto('/')
+                    page.locator('button[data-view="player"]').click()
+                    expect(page.locator('#now-title')).to_have_text('A')
+                    page.wait_for_function("JSON.parse(localStorage.getItem('karaokeBrowserPlayback'))?.owner")
+                yield owner, peer
+                assert not errors
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+
+
+def delay_handoff(peer):
+    peer.evaluate("""() => {
+      const send = BroadcastChannel.prototype.postMessage;
+      BroadcastChannel.prototype.postMessage = function(message) {
+        if (this.name !== 'karaokeBrowserPlayback') return send.call(this, message);
+        window.deliver = () => send.call(this, message);
+      };
+    }""")
+
+
+def playlist(page):
+    room = page.request.get('/v1/room').json()
+    return [song['id'] for song in room['entries']], [song['id'] for song in room['history']]
+
+
+@pytest.mark.parametrize('button', ['next-song', 'pitch-up', 'play-toggle'])
+def test_newer_play_or_pause_prevents_an_old_handoff(pages, button):
+    owner, peer = pages
+    session = owner.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).session')
+    delay_handoff(peer)
+    peer.locator(f'#{button}').click()
+    peer.wait_for_function('!!window.deliver')
+    owner.locator('#play-toggle').click()
+    if button == 'play-toggle':
+        owner.locator('#play-toggle').click()
+    peer.evaluate('deliver()')
+    peer.wait_for_function('!localStorage.karaokeBrowserPlaybackRequest')
+    saved = owner.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback)')
+    assert saved['owner'] and saved['session'] == session
+    assert saved['playback']['playing'] == (button != 'play-toggle')
+    if saved['playback']['playing']:
+        owner.wait_for_function('document.querySelector("#video").currentTime > .1')
+    assert playlist(owner) == (list('ABC'), [])
+
+
+def test_phone_tap_can_pause_before_a_late_next(pages, browser):
+    owner, peer = pages
+    owner.locator('#remote-toggle').click()
+    owner.locator('#play-toggle').click()
+    with browser.new_context(has_touch=True, is_mobile=True, viewport=dict(width=390, height=844)) as ctx:
+        phone = ctx.new_page()
+        phone.goto(owner.url + '?remote=1')
+        expect(phone.locator('#screen-status')).to_have_text('正在播放')
+        session = owner.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).session')
+        delay_handoff(peer)
+        peer.locator('#next-song').click()
+        peer.wait_for_function('!!window.deliver')
+        phone.locator('#play-toggle').tap()
+        expect(phone.locator('#screen-status')).to_have_text('已暂停')
+        peer.evaluate('deliver()')
+        expect(peer.locator('#next-song')).to_be_enabled()
+        assert owner.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).session') == session
+        assert owner.locator('#video').evaluate('video => video.paused')
+        assert playlist(owner) == (list('ABC'), [])
+
+
+@pytest.mark.parametrize('during_grant', [False, True])
+def test_reselecting_without_an_owner_expires_next(pages, during_grant):
+    owner, peer = pages
+    if during_grant:
+        # Pause delivery of the real transaction result after the old tab releases.
+        peer.evaluate("""() => {
+          const transaction = IDBDatabase.prototype.transaction;
+          IDBDatabase.prototype.transaction = function(...args) {
+            IDBDatabase.prototype.transaction = transaction;
+            const tx = transaction.apply(this, args);
+            tx.addEventListener('complete', event => {
+              event.stopImmediatePropagation();
+              window.finishGrant = () => tx.dispatchEvent(new Event('complete'));
+            }, {once:true});
+            return tx;
+          };
+        }""")
+        peer.locator('#next-song').click()
+        peer.wait_for_function('!!window.finishGrant')
+    else:
+        owner.goto('about:blank')
+        peer.locator('#next-song').hover()
+        peer.mouse.down()
+    peer.wait_for_function('!JSON.parse(localStorage.karaokeBrowserPlayback).owner')
+    for order in ('BAC', 'ABC'):
+        assert peer.request.post('/v1/room/commands', data=dict(action='reorder', order=list(order))).ok
+        expect(peer.locator('#now-title')).to_have_text(order[0])
+    if during_grant:
+        peer.evaluate('finishGrant()')
+    else:
+        peer.mouse.up()
+    expect(peer.locator('#next-song')).to_be_enabled()
+    assert playlist(peer) == (list('ABC'), [])
+    peer.locator('#play-toggle').click()
+    peer.wait_for_function('document.querySelector("#video").currentTime > .1')
+
+
+def test_shortcut_does_not_retarget_mouse_release(pages):
+    owner, _ = pages
+    button = owner.locator('#next-song')
+    button.hover()
+    owner.mouse.down()
+    owner.keyboard.press('n')
+    expect(owner.locator('#now-title')).to_have_text('B')
+    expect(button).to_be_enabled()
+    owner.mouse.up()
+    expect(button).to_be_enabled()
+    assert playlist(owner) == (list('BC'), [])
+
+
+def test_arrow_during_drag_cannot_seek_the_next_song(pages):
+    owner, peer = pages
+    slider = owner.locator('#seek')
+    slider.focus()
+    slider.hover()
+    owner.mouse.down()
+    assert peer.request.post('/v1/room/commands', data=dict(action='remove', entry_id='A')).ok
+    expect(owner.locator('#now-title')).to_have_text('B')
+    slider.press('ArrowRight')
+    box = slider.bounding_box()
+    assert box
+    owner.mouse.move(box['x'] + .8 * box['width'], box['y'] + box['height']/2)
+    owner.mouse.up()
+    expect(slider).to_have_value('0')
+    slider.press('ArrowRight')
+    expect(slider).to_have_value('0.1')
+
+
+def test_every_step_and_toggle_counts_during_one_handoff(pages):
+    owner, peer = pages
+    delay_handoff(peer)
+    for button in ('pitch-up', 'lead-toggle', 'play-toggle'):
+        peer.locator(f'#{button}').dblclick()
+    peer.evaluate('deliver()')
+    expect(owner.locator('#pitch-value')).to_have_text('+2')
+    expect(owner.locator('#lead-value')).to_have_text('0%')
+    saved = peer.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).playback')
+    assert not saved['playing']
+    assert playlist(peer) == (list('ABC'), [])
+
+
+def test_newer_lead_wins_without_canceling_pitch(pages):
+    owner, peer = pages
+    delay_handoff(peer)
+    peer.locator('#pitch-up').click()
+    peer.wait_for_function('!!window.deliver')
+    peer.locator('#lead-toggle').click()
+    owner.locator('#lead-toggle').click()
+    owner.locator('#lead-down').click()
+    peer.evaluate('deliver()')
+    expect(owner.locator('#pitch-value')).to_have_text('+1')
+    expect(peer.locator('#lead-value')).to_have_text('95%')
+
+
+def test_pause_after_next_during_handoff_stops_before_output(pages):
+    owner, peer = pages
+    owner.locator('#play-toggle').click()
+    owner.wait_for_function('JSON.parse(localStorage.karaokeBrowserPlayback).playback.played_at')
+    delay_handoff(peer)
+    peer.locator('#next-song').click()
+    peer.wait_for_function('!!window.deliver')
+    peer.locator('#pitch-up').click()
+    peer.locator('#play-toggle').click()
+    peer.evaluate('deliver()')
+    expect(peer.locator('#now-title')).to_have_text('B')
+    expect(peer.locator('#next-song')).to_be_enabled()
+    expect(peer.locator('#pitch-value')).to_have_text('原调')
+    assert not peer.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).playback.playing')
+    assert playlist(peer) == (list('BC'), ['A'])
+
+
+@pytest.mark.parametrize('other_tab', [False, True])
+def test_preview_can_pause_a_removed_performance(pages, other_tab):
+    owner, peer = pages
+    page = peer if other_tab else owner
+    owner.locator('#play-toggle').click()
+    owner.wait_for_function('JSON.parse(localStorage.karaokeBrowserPlayback).playback.played_at')
+    assert peer.request.post('/v1/room/commands', data=dict(action='remove', entry_id='A')).ok
+    expect(owner.locator('#nav-count')).to_have_text('2')
+    page.locator('[data-entry="C"] .entry-title button').click()
+    page.get_by_role('button', name='暂停演唱并试听').click()
+    page.wait_for_function('document.querySelector("#preview-player video").currentTime > .1')
+    expect(owner.locator('#now-title')).to_have_text('B')
+    assert owner.locator('#video').evaluate('video => video.paused')
+    assert playlist(owner) == (list('BC'), ['A'])

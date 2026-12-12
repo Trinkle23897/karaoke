@@ -178,9 +178,30 @@ function grantPlayback(claim, key) {
 
 const HANDOFF_MS = 1800;
 export const playbackKey = 'karaokeBrowserPlayback';
-const selectionKey = (room, selection, entry) => `${room}:${selection}:${entry?.id}`;
-export function playbackTarget({session, playback}, selection = selectionKey(playback.room_id, playback.selection || 0, playback.entry)) {
-  return `${session}:${playback.room_stream}:${selection}`;
+export const controlGroup = action => action === 'lead' || action === 'pitch' ? action : 'transport';
+
+// Absolute control values are also the offer for the next tap, even before
+// the screen confirms them. Never preview a queue edit or start a clock.
+export function setControl(view, action, extra) {
+  if (action === 'lead') {
+    const level = bounded(extra.level, 0, 1, view.levels.lead_vocals);
+    view.levels = {...view.levels, lead_vocals:level};
+    if (level > 0) view.lead_restore = level;
+  } else if (action === 'pitch') view.pitch_semitones = extra.pitch_semitones;
+  else if (action === 'play' || action === 'pause') view.playing = action === 'play';
+}
+
+const selectionKey = (room, stream, selection, entry) => `${room}:${stream}:${selection}:${entry?.id}`;
+export function playbackTarget({session, playback}, group = 'transport', local) {
+  const selection = local?.selectionKey ?? selectionKey(playback.room_id, playback.room_stream, playback.selection || 0, playback.entry);
+  return `${session}:${selection}:${group}:${(local || playback).revisions?.[group] || 0}`;
+}
+
+// Even a mixer gesture that transfers sound must respect a newer play/pause.
+// Progress saves and controls in unrelated groups don't expire the request.
+export function handoffTarget(record, group = 'transport', local) {
+  const target = playbackTarget(record, group, local);
+  return group === 'transport' ? target : `${target}:${(local || record.playback).revisions?.transport || 0}`;
 }
 
 export class PlaybackTabs {
@@ -250,7 +271,7 @@ export class PlaybackTabs {
       if (elapsed < 0 || elapsed >= HANDOFF_MS || !this.owns()) return;
       // Validate before stopping sound. The same session may already be
       // singing a different selection, including the same song a second time.
-      if (notice.target !== playbackTarget(this.record) || yieldAudio(notice) === false) this.withdraw(value);
+      if (notice.target !== handoffTarget(this.record, notice.group) || yieldAudio(notice) === false) this.withdraw(value);
     };
     if (typeof BroadcastChannel !== 'undefined') {
       this.channel = new BroadcastChannel(this.key);
@@ -267,12 +288,11 @@ export class PlaybackTabs {
       if (this.storage.getItem(this.requestKey) === value) this.storage.removeItem(this.requestKey);
     } catch { /* The notice also expires if this page disappears. */ }
   }
-  waitForRelease(target, {pause = false, isRetired, signal} = {}) {
-    if (this.checkRelease || signal?.aborted || playbackTarget(this.read()) !== target) return Promise.resolve(false);
+  waitForRelease(target, {group, pause = false, isRetired, signal} = {}) {
+    if (this.checkRelease || signal?.aborted || handoffTarget(this.read(), group) !== target) return Promise.resolve(false);
     return new Promise(resolve => {
-      const retired = isRetired?.();
-      const value = JSON.stringify({target, pause, retired,
-        id:`${this.id}:${++this.sequence}`, at:Date.now(), broadcast:Boolean(this.channel)});
+      const retired = isRetired?.(), id = `${this.id}:${++this.sequence}`;
+      const value = JSON.stringify({id, target, group, pause, retired, at:Date.now(), broadcast:Boolean(this.channel)});
       this.storage.setItem(this.requestKey, value);
       const done = valid => {
         clearTimeout(timer);
@@ -284,8 +304,12 @@ export class PlaybackTabs {
       const cancel = () => done(false);
       this.checkRelease = (expired = false) => {
         const record = this.read();
-        if (playbackTarget(record) !== target) return done(false);
-        if (!record.owner || (pause && !record.playback.playing)) return done(true);
+        // Pausing a removed entry can select the next song. Only the pause
+        // saved for this request can authorize that change of target.
+        if (pause && record.playback.audition_pause === id && record.owner && !record.playback.playing)
+          return done(playbackTarget(record));
+        if (handoffTarget(record, group) !== target) return done(false);
+        if (!record.owner) return done(!pause);
         if (isRetired?.() !== retired) return done(false);
         try {
           if (this.storage.getItem(this.requestKey) !== value) return done(false);
@@ -301,15 +325,18 @@ export class PlaybackTabs {
   // A preview borrows the sound output, never the screen's session. Closing
   // it before the pause withdraws the notice; after the pause the screen stays.
   async pauseOwner(target, signal) {
-    if (this.claiming || !this.read().owner) return false;
-    return await this.waitForRelease(target, {pause:true, signal}) && !signal.aborted &&
-      playbackTarget(this.read()) === target && !this.record.playback.playing;
+    const {session, owner} = this.read();
+    if (this.claiming || !owner) return false;
+    const paused = await this.waitForRelease(target, {pause:true, signal});
+    const record = this.read();
+    return paused && !signal.aborted && owner === record.owner && session === record.session &&
+      !record.playback.playing && playbackTarget(record) === paused ? paused : false;
   }
-  acquire({restore = false, idle = false, target = playbackTarget(this.read()), isRetired,
+  acquire({restore = false, preselection, group, target = handoffTarget(this.read(), group), isRetired,
     signal, prompt = true, allowed = () => true} = {}) {
     if (signal?.aborted || !allowed()) return Promise.resolve(false);
     const current = this.read(), expectedSession = current.session, saved = this.suspendedSession;
-    if (playbackTarget(current) !== target || (idle && current.owner)) return Promise.resolve(false);
+    if (handoffTarget(current, group) !== target || (preselection && current.owner)) return Promise.resolve(false);
     if (this.claiming) return this.claiming;
     if (restore) {
       this.suspendedSession = undefined;
@@ -318,11 +345,11 @@ export class PlaybackTabs {
 
     const cancel = () => { if (this.claiming === pending) this.cancelClaim(); };
     const pending = Promise.resolve().then(async () => {
-      const active = () => pending === this.claiming && allowed() && playbackTarget(this.read()) === target;
+      const active = () => pending === this.claiming && allowed() && handoffTarget(this.read(), group) === target;
       if (!active()) return false;
       let abandoned = false;
       if (current.owner) {
-        const valid = await this.waitForRelease(target, {isRetired});
+        const valid = await this.waitForRelease(target, {isRetired, group});
         if (!valid || !active()) return false;
         if (this.record.owner) {
           abandoned = prompt && window.confirm(this.key === playbackKey ?
@@ -335,8 +362,8 @@ export class PlaybackTabs {
       const eligible = () => active() && (!this.record.owner || abandoned);
       const publish = () => {
         if (!eligible()) return false;
-        const {playback} = this.record;
-        const silent = idle || (restore && (saved === null || !this.raw));
+        const playback = preselection || this.record.playback;
+        const silent = preselection || (restore && (saved === null || !this.raw));
         return this.write(silent ? {...playback, playing:false} : playback, {session});
       };
       if (!this.storage) return publish();
@@ -393,9 +420,16 @@ export class PlaybackTabs {
 // private to this browser. Only an already-running performance may outlive a
 // queue removal on another device; paused/restored selections must be current.
 export class LocalPlayback {
+  // Unclaimed screens can preselect but cannot resume or publish. Keep the
+  // same view until the saved record changes, including across A -> B -> A.
+  static fromTab({owner, playback}) {
+    return new LocalPlayback(owner ? playback : {...playback, playing:false});
+  }
   constructor(saved = {}) {
     this.entry = saved?.entry?.id && saved.entry.job_id ? saved.entry : null;
     this.selection = saved?.selection || 0;
+    this.revisions = {transport:0, lead:0, pitch:0, ...saved?.revisions};
+    this.auditionPause = saved?.audition_pause;
     this.roomId = saved?.room_id;
     this.otherFinishes = saved?.other_finishes;
     this.cursor = {revision:saved?.room_revision || 0, stream:saved?.room_stream, sequence:saved?.room_sequence};
@@ -440,6 +474,7 @@ export class LocalPlayback {
     this.canRecord = room.playback_protocol === 1;
     this.behind = this.needsRoom(room);
     if (owner && !this.behind) {
+      if (room.stream !== this.cursor.stream) this.auditionPause = undefined;
       this.roomId = room.room_id;
       this.cursor = {revision:room.revision ?? this.cursor.revision, stream:room.stream, sequence:room.sequence};
       this.updateSelection(room, clockOffset);
@@ -481,7 +516,10 @@ export class LocalPlayback {
   }
 
   select(entry, playing) {
-    if (this.entry?.id !== entry?.id) this.selection++;
+    if (this.entry?.id !== entry?.id) {
+      this.selection++;
+      this.auditionPause = undefined;
+    }
     this.entry = entry;
     // Playing is this browser's intent. An empty queue waits without a clock;
     // finishing the last song must not discard the request to keep singing.
@@ -496,7 +534,7 @@ export class LocalPlayback {
     return this.state.started_at === null ? this.state.position : this.livePosition;
   }
 
-  get selectionKey() { return selectionKey(this.roomId, this.selection, this.entry); }
+  get selectionKey() { return selectionKey(this.roomId, this.cursor.stream, this.selection, this.entry); }
   get allSkipped() { return !this.entry && this.skipped.size > 0; }
 
   observe(entryId, startedAt, position) {
@@ -560,11 +598,11 @@ export class LocalPlayback {
   // the same receipt objects across commands while a POST is in flight.
   applyCommand(action, extra, room, clockOffset, persist) {
     const next = Object.assign(Object.create(LocalPlayback.prototype), this, {
-      state:{...this.state, levels:{...this.state.levels}},
-      skipped:new Set(this.skipped), pendingFinishes:[...this.pendingFinishes],
+      state:{...this.state}, skipped:new Set(this.skipped), pendingFinishes:[...this.pendingFinishes],
     });
     if (!next.command(action, extra, room.entries, clockOffset)) return null;
     const view = next.reconcile(room, clockOffset);
+    if (action === 'pause') next.auditionPause = extra.audition;
     if (!persist(next.save())) return null;
     Object.assign(this, next);
     return view;
@@ -579,6 +617,11 @@ export class LocalPlayback {
       this.pendingFinishes.push({action, entry_id:extra.remove_id, playback_started_at:null});
       return true;
     }
+    if (action !== 'ready' && action !== 'buffering') {
+      const group = controlGroup(action);
+      this.revisions = {...this.revisions, [group]:this.revisions[group]+1};
+      if (group === 'transport') this.auditionPause = undefined;
+    }
     if (['next','remove'].includes(action)) {
       if (this.entry) {
         if (action === 'next' && (extra.waiting || this.entry.status !== 'completed')) this.skipped.add(this.entry.id);
@@ -589,11 +632,8 @@ export class LocalPlayback {
       }
       const target = entries.find(entry => entry.id !== this.entry?.id && !this.skipped.has(entry.id) && !this.isFinished(entry.id));
       this.select(target || null, state.playing);
-    } else if (action === 'lead') {
-      state.levels.lead_vocals = bounded(extra.level, 0, 1, state.levels.lead_vocals);
-      if (state.levels.lead_vocals > 0) state.lead_restore = state.levels.lead_vocals;
-    } else if (action === 'pitch') {
-      state.pitch_semitones = extra.pitch_semitones;
+    } else if (action === 'lead' || action === 'pitch') {
+      setControl(state, action, extra);
     } else if (action === 'play') {
       if (this.allSkipped) this.skipped.clear();
       state.load_error = '';
@@ -625,7 +665,8 @@ export class LocalPlayback {
 
   save() {
     const {started_at, ...state} = this.state; // A new owner must establish its own output clock.
-    return {...state, entry:this.entry, selection:this.selection, room_id:this.roomId,
+    return {...state, entry:this.entry, selection:this.selection, revisions:this.revisions, audition_pause:this.auditionPause,
+      room_id:this.roomId,
       room_revision:this.cursor.revision, room_stream:this.cursor.stream, room_sequence:this.cursor.sequence,
       position:this.position(), positioned:this.positioned,
       played_at:this.playedAt, pending_finishes:this.pendingFinishes, other_finishes:this.otherFinishes, skipped_ids:[...this.skipped]};

@@ -7,17 +7,24 @@ import {StemStream} from './stem-stream.js';
 export function bindAimedButton(button, act, aim, press = () => {}) {
   const capture = event => ({target:aim(), value:press(event)});
   let pointer, space;
-  button.onpointerdown = event => { pointer = capture(event); };
-  button.onpointercancel = () => { pointer = null; };
+  button.onpointerdown = event => { if (event?.isPrimary !== false) pointer = capture(event); };
+  button.onpointercancel = event => { if (event?.isPrimary !== false) pointer = null; };
   button.onkeydown = event => {
     if (event.repeat && event.key === 'Enter') event.preventDefault();
     if (!event.repeat && event.code === 'Space') space = capture(event);
   };
-  button.onblur = () => { space = null; };
+  button.onkeyup = event => { if (space && event.code === 'Space') space.released = true; };
+  button.onfocusout = () => { space = null; };
   button.onclick = event => {
-    const held = event.detail ? pointer : event.isTrusted && space;
-    pointer = null;
-    if (event.isTrusted && !event.detail) space = null;
+    let held;
+    if (event.detail) {
+      // WebKit can deliver a touch release as a mouse click with a different ID.
+      held = pointer;
+      pointer = null;
+    } else if (event.isTrusted && space?.released) {
+      held = space;
+      space = null;
+    }
     const {target, value} = held || capture(event);
     act(event, target, value);
   };
@@ -51,13 +58,15 @@ export function bindSongButton(button, current, act, aim = () => undefined) {
 
 // The slider can outlive a song. Commit only to the entry the user grabbed.
 export function bindSeek(input, currentId, refresh, commit, aim = () => undefined) {
-  let gesture;
+  let pointer, gesture;
   const dragging = () => Boolean(gesture && gesture.id === currentId() && gesture.aim === aim());
   const cancel = () => { gesture = null; refresh(); };
   const grab = () => ({id:currentId(), aim:aim()});
-  input.onpointerdown = () => { gesture = grab(); };
+  input.onpointerdown = () => { gesture = pointer = grab(); };
   input.oninput = () => {
-    gesture ??= grab(); // Keyboard and assistive input.
+    // A blur or a keyboard change can finish an input while the thumb is
+    // still held. Further movement still belongs to the original press.
+    gesture ??= pointer || grab();
     refresh();
   };
   input.onchange = () => {
@@ -66,10 +75,12 @@ export function bindSeek(input, currentId, refresh, commit, aim = () => undefine
     gesture = null;
     commit(Number(input.value), id, at);
   };
-  input.onpointercancel = input.onblur = cancel;
-  input.onpointerup = () => {
+  input.onblur = cancel;
+  input.onpointercancel = () => { pointer = null; cancel(); };
+  input.onpointerup = input.onlostpointercapture = () => {
     // Tapping the existing position may release the thumb without a change.
-    const released = gesture;
+    const released = pointer;
+    pointer = null;
     setTimeout(() => { if (released && released === gesture) cancel(); }, 0);
   };
   return dragging;

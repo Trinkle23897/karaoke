@@ -1,7 +1,7 @@
 import { Player, bindAimedButton, bindSeek, bindSongButton, stepPitch, leadLevel } from './player.js';
 import { bindPreviewButton, mountPreview } from './preview.js';
 import { RemoteControl, RemoteDisplay, REMOTE_ERRORS } from './remote.js';
-import { LocalPlayback, PlaybackTabs, RoomEvents, playbackKey, playbackTarget, queueToTop, queueTopCandidates, preparationRetry, request } from './room-state.js';
+import { LocalPlayback, PlaybackTabs, RoomEvents, controlGroup, handoffTarget, playbackKey, playbackTarget, setControl, queueToTop, queueTopCandidates, preparationRetry, request } from './room-state.js';
 import { createVideoSearch, createViewHistory, previewURL, searchLibrary, artistLibrarySongs, librarySongs, libraryArtists, songArtists, paginateSongs, filterSongs, playCount, orderResults, queueKey, queuePosition, queuePositions, historySuggestions, lyricLabel } from './search.js';
 
 const $ = id => document.getElementById(id);
@@ -15,8 +15,8 @@ function browserStorage(name) {
 const remote = new URLSearchParams(location.search).get('remote') === '1' ? createRemote() : null;
 const pageId = `${Date.now()}-${Math.random()}`;
 const tabs = remote ? null : new PlaybackTabs(browserStorage('localStorage'), pageId, browserStorage('sessionStorage'));
-let playback = remote || new LocalPlayback(tabs.record.playback);
-let tabView = tabs?.record, run = null, activated = false;
+let playback = remote || LocalPlayback.fromTab(tabs.record);
+let tabView = tabs?.record, run = null, activated = false, handoff = null;
 let finishRetry, finishDelay = 1000, queueSyncError = false, savePending = false, connected = false;
 let lastPlaybackSave = 0;
 const stages = {download:'下载音频', download_video:'下载视频', verify_video:'校验视频', decode_audio:'提取音频', decode_native:'准备音频母版', separate_music:'分离伴奏', separate_lead:'分离主唱', package_two_stems:'整理音轨', package_three_stems:'整理音轨', resample_vocals:'整理人声', transcribe:'识别歌词', prepare_lyrics:'整理歌词', detect_language:'确认演唱语言', align_words:'对齐歌词', align_phonemes:'对齐起唱时间', align_repeats:'检查重复段落', align_context:'校准字幕', validate_timing:'核对起唱时间', render:'生成字幕画面', mux_video:'合成字幕 MV'};
@@ -38,10 +38,21 @@ const navigation = createViewHistory(history, () => ({query:$('song-input').valu
   filter, view, queueTab, libraryPage, queuePage, historyPage, historyQuery:$('history-query').value,
   videoSource, searchOrder, catalogueSelection, search:videoSearch.snapshot(), scroll:pendingScroll ?? scrollY}), restoreView);
 const current = () => playback.entry;
-const aim = (group = 'transport') => remote ? remote.target(group) : playbackTarget(tabView, playback.selectionKey);
-const playAction = () => remote ? remote.toggleAction() :
-  state.playing && tabs.owns() && (activated || player.unlocked || !soundLocked()) ? 'pause' : 'play';
-const playingEntryId = () => player?.unlocked && playAction() === 'pause' && current()?.status === 'completed' ? current().id : '';
+const aim = (group = 'transport') => remote ? remote.target(group) :
+  (tabView.owner === pageId ? playbackTarget : handoffTarget)(tabView, group, playback);
+function controls() {
+  if (!handoff || handoff.target !== aim()) return state;
+  const view = {...state, playing:handoff.playing};
+  for (const {action, extra, group} of handoff.commands)
+    if (extra.target === aim(group)) setControl(view, action, extra);
+  return view;
+}
+function playAction(view) {
+  if (remote) return remote.toggleAction();
+  if (view !== state) return view.playing ? 'pause' : 'play';
+  return state.playing && tabs.owns() && (activated || player.unlocked || !soundLocked()) ? 'pause' : 'play';
+}
+const playingEntryId = () => player?.unlocked && state.playing && tabs.owns() && current()?.status === 'completed' ? current().id : '';
 const playingEntries = () => [...new Set([...(state.playing_entry_ids || []), playingEntryId()].filter(Boolean))];
 const queueOrder = id => queueToTop(state.entries, id, playingEntries());
 
@@ -51,8 +62,7 @@ function renderRange(input) {
   if (input.style.getPropertyValue('--range-fill') !== fill) input.style.setProperty('--range-fill', fill);
 }
 
-function renderMixer(unavailable) {
-  const level = state.levels.lead_vocals;
+function renderMixer(unavailable, level) {
   $('lead-toggle').textContent = `主唱：${level > 0 ? '开' : '关'}`;
   $('lead-toggle').setAttribute('aria-pressed', String(level > 0));
   $('lead-value').textContent = `${Math.round(level * 100)}%`;
@@ -93,13 +103,35 @@ function toast(message, entry) {
 async function command(action, extra = {}) {
   if (!events.room) return null;
   if (remote) return remoteCommand(action, extra);
-  const target = extra.target ?? aim();
-  if (target !== aim()) return null;
-  const owner = tabs.owns(tabView.session), selection = playback.selectionKey;
+  const group = controlGroup(action), {target} = extra;
+  if (target !== aim(group)) return null;
+  const owner = tabs.owns(tabView.session);
   const sing = action === 'play' || (!owner && playback.state.playing && action !== 'pause');
   if (sing) enableSound(true); // Activation must happen inside the original gesture.
-  if (!owner && (!await claimPlayback({target}) || selection !== playback.selectionKey)) return null;
-  return localCommand(action, extra, true);
+  if (owner) return localCommand(action, extra, true);
+  if (!handoff) {
+    const batch = handoff = {target:aim(), selection:playback.selectionKey, playing:state.playing, commands:[]};
+    batch.ready = claimPlayback({target, group}).then(claimed => {
+      if (handoff !== batch) return;
+      handoff = null;
+      if (claimed && batch.selection === playback.selectionKey) {
+        // Compare against the owner's final revisions once. Commands in this
+        // synchronous batch can change the selection themselves. Preserve
+        // play/pause intent and lead volume, but never retarget a song edit.
+        const revisions = playback.revisions;
+        for (const {action, extra, group, revision} of batch.commands) {
+          if (revision !== revisions[group]) continue;
+          if (playback.selectionKey !== batch.selection && !['play','pause','lead'].includes(action)) continue;
+          if (!localCommand(action, extra, true)) break;
+        }
+      }
+      updateTransport();
+    });
+  }
+  if (handoff.target !== aim()) return null;
+  handoff.commands.push({action, extra, group, revision:playback.revisions[group]});
+  updateTransport();
+  return handoff.ready;
 }
 
 function enableSound(gesture = false) {
@@ -732,12 +764,13 @@ async function acquirePreviewAudio(transfer, target, prompt = true) {
   if (signal.aborted || target !== current.target || transfer !== current.singing) return null;
   if (transfer) {
     if (remote || target !== aim()) return null;
-    const paused = tabs.owns() ? localCommand('pause', {}, true) :
+    const paused = tabs.owns() ? localCommand('pause', {}, true) && aim() :
       await tabs.pauseOwner(target, signal).catch(() => false);
     if (!paused || signal.aborted) {
       if (!signal.aborted) toast('演唱未暂停，请在播放页确认后再试');
       return null;
     }
+    target = paused;
   }
   const allowed = () => {
     const song = sharedSong();
@@ -1003,7 +1036,7 @@ function updateTransport() {
   const poster = song?.poster || '';
   if ($('video').getAttribute('poster') !== poster) $('video').setAttribute('poster', poster);
   $('player-elapsed').innerHTML = preparationElapsedHTML(song) || lyricNote(song);
-  const playing = playAction() === 'pause';
+  const view = controls(), playing = playAction(view) === 'pause';
   $('play-icon').setAttribute('href', playing ? '#i-pause' : '#i-play');
   $('play-toggle').setAttribute('aria-label', playing ? '暂停' : playback.allSkipped ? '唱已跳过的歌' : state.load_error || remote?.phase === 'error' ? '重试加载' : '播放');
   $('play-toggle').disabled = unavailable || (!song && !state.playing && !playback.allSkipped);
@@ -1011,13 +1044,13 @@ function updateTransport() {
   $('transport-restart').disabled = $('seek').disabled = unavailable || song?.status !== 'completed';
   $('seek').max = song?.duration || 1;
   $('duration').textContent = time(song?.duration);
-  const pitch = state.pitch_semitones || 0;
+  const pitch = view.pitch_semitones || 0;
   $('pitch-value').textContent = pitch ? `${pitch > 0 ? '+' : '−'}${Math.abs(pitch)}` : '原调';
   $('pitch-value').setAttribute('aria-label', `当前${pitch ? `${pitch > 0 ? '升' : '降'} ${Math.abs(pitch)} 个半音` : '原调'}`);
   const noPitch = unavailable || Boolean(remote && !song);
   $('pitch-down').disabled = noPitch || pitch <= -6;
   $('pitch-up').disabled = noPitch || pitch >= 6;
-  renderMixer(unavailable);
+  renderMixer(unavailable, view.levels.lead_vocals);
   if (remote) renderRemote();
   updateTime(remote ? remote.position() : player.position() ?? state.position);
 }
@@ -1199,10 +1232,6 @@ function refreshPlayback(save = false) {
         window.confirm(`上次切歌没有同步。确认从待唱移除《${song.title}》？取消会保留这首歌。`));
       save = true;
     }
-  } else if (tabs && !tabView.owner) {
-    // Show a fresh, paused preselection while no tab owns the screen. It
-    // cannot publish changes or send queue operations until an explicit claim.
-    playback = new LocalPlayback({...tabView.playback, playing:false}).forRoom(events.room);
   }
   state = playback.reconcile(events.room, clockOffset, owner || !tabView?.owner);
   if (previous?.id !== current()?.id) clearRun();
@@ -1414,12 +1443,12 @@ $('history-list').onclick = async event => {
   finally { button.disabled = false; }
 };
 // A remote press keeps the display, tab and song it began on.
-bindAimedButton($('play-toggle'), (event, target, action) => command(action, {target}), aim, playAction);
+bindAimedButton($('play-toggle'), (event, target, action) => command(action, {target}), aim, () => playAction(controls()));
 for (const [id, step] of [['pitch-down', -1], ['pitch-up', 1]])
   bindAimedButton($(id), (event, target, pitch_semitones) => {
     if (pitch_semitones && player?.pitchError) return toast(player.pitchError.message);
     return command('pitch', {pitch_semitones, target});
-  }, () => aim('pitch'), () => stepPitch(state, step));
+  }, () => aim('pitch'), () => stepPitch(controls(), step));
 if (!remote) bindAimedButton($('screen-start'), (event, target) => command('play', {target}), aim);
 bindSongButton($('screen-retry'), current, (song, target) => {
   if (target === aim()) retryPreparation(song.id);
@@ -1450,7 +1479,7 @@ $('now-song').onclick = () => switchView('player');
 bindSongButton($('transport-restart'), current, (song, target) => command('restart', {entry_id:song.id, target}), aim);
 bindSongButton($('skip-intro'), current, (song, target) => command('skip_intro', {entry_id:song.id, target}), aim);
 for (const [id, step] of [['lead-toggle', 0], ['lead-down', -5], ['lead-up', 5]])
-  bindAimedButton($(id), (event, target, level) => command('lead', {level, target}), () => aim('lead'), () => leadLevel(state, step));
+  bindAimedButton($(id), (event, target, level) => command('lead', {level, target}), () => aim('lead'), () => leadLevel(controls(), step));
 $('storage-form').onsubmit = async event => {
   event.preventDefault();
   $('storage-save').disabled = true;
@@ -1600,7 +1629,7 @@ function stopPlayback() {
 }
 function readTabPlayback(fromStream = false) {
   const record = tabs.read();
-  let next = record.change === tabView.change ? playback : new LocalPlayback(record.playback);
+  let next = record.change === tabView.change ? playback : LocalPlayback.fromTab(record);
   if (fromStream) next = next.forRoom(events.room);
   if (next === playback) return false;
   if (tabView.owner !== record.owner) renderRemoteToggle();
@@ -1617,9 +1646,9 @@ function followPlayback() {
 // Only the page already singing can keep an entry after its removal.
 // Either side of a handoff may learn about the removal first.
 const isRetired = () => Boolean(current() && !events.room?.entries.some(entry => entry.id === current().id));
-function releasePlayback({target, pause, retired}) {
-  if (target !== aim()) return false;
-  if (pause) return !state.playing || Boolean(localCommand('pause', {}, true));
+function releasePlayback({id, target, group, pause, retired}) {
+  if (savePending || target !== handoffTarget(tabView, group, playback)) return false;
+  if (pause) return state.playing && Boolean(localCommand('pause', {audition:id}, true));
   observePlayback();
   if (playback.live && (retired || isRetired())) return false;
   // A failed write must not stop a working screen or disconnect its phone.
@@ -1649,17 +1678,21 @@ async function catchUpRoom() {
   toast('正在同步歌单，请稍后再试');
   return false;
 }
-async function claimPlayback({restore = false, idle = false, target}) {
-  const selection = playback.selectionKey, grant = playbackTarget(tabView);
-  const stale = () => { toast('歌曲已切换，请重新操作'); return false; };
+async function claimPlayback({restore = false, idle = false, target, group}) {
+  const selection = playback.selectionKey, grant = handoffTarget(tabView, group);
+  const stale = () => { toast(selection !== playback.selectionKey ? '歌曲已切换，请重新操作' : '播放状态已变化，请重新操作'); return false; };
   // Synchronize before interrupting the other tab. Its final handoff may
   // include newer room changes too, so check both sides of the transfer.
   const otherStream = tabView.owner && playback.cursor.stream && playback.cursor.stream !== events.instance;
   if (target && (otherStream || playback.needsRoom(events.room)) && !await catchUpRoom()) return false;
   try {
-    if (target && target !== aim()) return stale();
-    if (!await tabs.acquire({restore, idle:idle || (!restore && !tabView.owner), target:grant, isRetired})) {
-      if (target && grant !== playbackTarget(tabs.read())) return stale();
+    if (target && (target !== aim(group) || (tabView.owner && target !== grant))) return stale();
+    const preselection = idle || (!restore && !tabView.owner) ? playback.save() : null;
+    // A selection can change after the old page releases and before the
+    // database grants ownership. Never overwrite that view with the old one.
+    const allowed = () => restore || selection === playback.selectionKey;
+    if (!await tabs.acquire({restore, preselection, group, target:grant, isRetired, allowed})) {
+      if (target && (!allowed() || grant !== handoffTarget(tabs.read(), group))) return stale();
       if (target && events.room) toast('未能接管，请在原播放页操作');
       return false;
     }
@@ -1702,6 +1735,7 @@ window.addEventListener('online', () => {
   connectEvents(true);
 });
 window.addEventListener('pagehide', () => {
+  handoff = null;
   closePreview();
   events.suspend();
   if (remote) return;

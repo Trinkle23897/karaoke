@@ -1,3 +1,5 @@
+import {controlGroup as group, setControl} from './room-state.js';
+
 // A display owns its playback and opts in. A remote only asks; it never plays,
 // and a command that is late, repeated or meant for another song does nothing.
 const NEEDS_SOUND = new Set(['play','restart','next','seek','skip_intro']);
@@ -11,13 +13,13 @@ const refused = error => error?.status >= 400 && error.status < 500 && ![408, 42
 // The same entry can be selected again before a delayed command arrives.
 const sameSelection = (a, b) => a.selection === b.selection && (a.entry_id ?? null) === (b.entry_id ?? null);
 
-const group = action => action === 'lead' || action === 'pitch' ? action : 'transport';
-
 export class RemoteDisplay {
   constructor(key, send, host, clockOffset = () => 0) {
     Object.assign(this, {key, send, host, clockOffset, seq:0, unconfirmed:0, generation:0,
       revisions:{transport:0, lead:0, pitch:0}});
   }
+  // Fence older phone commands only for screen input. Already queued phone
+  // commands can share a revision and must still run in submission order.
   local(action) { this.revisions[group(action)]++; }
   start(tab, instance) {
     if (tab === this.tab && instance === this.instance) return;
@@ -218,16 +220,12 @@ function positionAt({position, started_at}, now) {
 // Replay the absolute commands on a fresh copy of the reported controls.
 // Only a display report can select an entry or start a clock.
 function preview(view, {body, at}, intro) {
+  setControl(view, body.action, body);
   switch (body.action) {
-    case 'lead':
-      view.levels.lead_vocals = body.level;
-      if (body.level > 0) view.lead_restore = body.level;
-      return;
-    case 'pitch': view.pitch_semitones = body.pitch_semitones; return;
+    case 'lead': case 'pitch': return;
     case 'next': case 'remove': view.phase = 'pending'; return;
     case 'play': case 'pause':
       view.position = positionAt(view, at);
-      view.playing = body.action === 'play';
       break;
     case 'seek': view.position = body.position; break;
     case 'restart': view.position = 0; break;

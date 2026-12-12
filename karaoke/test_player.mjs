@@ -265,7 +265,7 @@ test('leaving while a claim is waiting cancels it, and an unanswered request can
   assert.equal(first.owns(),true);
   globalThis.window.confirm=()=>true;
   assert.equal(await next.acquire({prompt:false}),false);
-  assert.equal(await next.acquire({idle:true}),false);
+  assert.equal(await next.acquire({preselection:next.read().playback}),false);
   assert.equal(first.owns(),true);
   const claim=next.acquire();
   next.suspend({});
@@ -316,7 +316,7 @@ test('canceling a preview on either side of the pause keeps the original screen 
   await owner.acquire();
   owner.write({entry:song, position:9, playing:true});
   const {session}=owner.record;
-  owner.listen(({pause})=>pause && owner.write({...owner.record.playback, playing:false}));
+  owner.listen(({pause,id})=>pause && owner.write({...owner.record.playback, playing:false, audition_pause:id}));
   for (const before of [true,false]) {
     const preview=new AbortController();
     const paused=peer.pauseOwner(playbackTarget(owner.record),preview.signal);
@@ -330,7 +330,7 @@ test('canceling a preview on either side of the pause keeps the original screen 
     assert.equal(owner.record.playback.position,9);
   }
   owner.suspend({...owner.record.playback, playing:true});
-  assert.equal(await peer.acquire({idle:true}),true);
+  assert.equal(await peer.acquire({preselection:peer.read().playback}),true);
   assert.equal(peer.record.playback.playing,false);
   assert.equal(peer.record.playback.position,9);
 });
@@ -345,6 +345,7 @@ test('a held preview control cannot turn on sound or pause a new performance', (
   button.onpointerdown(); selection='second:B'; button.onclick({detail:1});
   button.onkeydown({code:'Space'}); selection='second:C';
   button.onkeydown({code:'Space',repeat:true});
+  button.onkeyup({code:'Space'});
   button.onclick({detail:0,isTrusted:true});
   assert.deepEqual(actions,[]);
   button.onclick({detail:0});
@@ -627,10 +628,30 @@ test('a remote step or level button keeps the target it was pressed on, and ever
   button.onpointerdown(); tab='second'; // The display changed song during the press.
   button.onclick({detail:1});
   button.onpointerdown(); button.onclick({detail:2}); // A quick second tap still steps.
-  button.onpointerdown(); tab='third'; // A press slides off the button and is abandoned.
+  button.onpointerdown(); tab='third'; button.onpointercancel();
   button.onclick({detail:0}); // A keyboard activation aims where it is now.
   tab='fourth'; button.onclick({detail:1}); // A click with no press of its own.
   assert.deepEqual(aims,['first','second','third','fourth']);
+});
+
+test('a shortcut or Enter during a held Next cannot retarget its release', () => {
+  for (const pointer of [true, false]) {
+    const entries = ['a','b','c'].map(id => ({id,job_id:id,status:'completed'}));
+    const local = new LocalPlayback(), next = {};
+    local.reconcile({entries});
+    bindSongButton(next, () => local.entry, song => local.command('next',{entry_id:song.id},entries));
+    if (pointer) next.onpointerdown({pointerId:1});
+    else next.onkeydown({code:'Space'});
+    next.onclick({detail:0, isTrusted:!pointer}); // N invokes click(); Enter clicks on keydown.
+    assert.equal(local.entry.id,'b');
+    if (pointer) next.onclick({detail:1, pointerId:1, timeStamp:1000});
+    else {
+      next.onkeyup({code:'Space'});
+      next.onclick({detail:0,isTrusted:true});
+    }
+    assert.equal(local.entry.id,'b');
+    assert.deepEqual(local.pendingFinishes.map(item=>item.entry_id),['a']);
+  }
 });
 
 test('releasing a progress drag after the song ends cannot seek the next entry for the same recording', () => {
@@ -645,13 +666,15 @@ test('releasing a progress drag after the song ends cannot seek the next entry f
   slider.onpointerdown();
   local.reconcile({entries:entries.toReversed()});
   local.reconcile({entries}); // The row is the same again, but the gesture has expired.
-  slider.value='8'; slider.oninput(); slider.onchange();
+  slider.value='8'; slider.oninput(); slider.onpointerup(); slider.onchange();
   assert.equal(local.position(),0);
   slider.onpointerdown();
   slider.value = '75'; slider.oninput();
   local.command('next',{entry_id:'one'},entries);
   assert.equal(local.reconcile({entries}).current_id,'two');
-  slider.oninput(); slider.onchange();
+  slider.onblur();
+  slider.value = '.1'; slider.oninput(); slider.onchange(); // Key while still dragging.
+  slider.value = '98'; slider.oninput(); slider.onpointerup(); slider.onchange();
   assert.equal(local.position(),0);
   assert.equal(slider.value,'0');
   const first=target();
@@ -659,7 +682,7 @@ test('releasing a progress drag after the song ends cannot seek the next entry f
   assert.equal(local.position(),12);
   slider.onpointerdown(); slider.value = '36'; slider.oninput(); slider.onpointercancel();
   assert.equal(slider.value,'12');
-  slider.onpointerdown(); tab='second'; slider.value = '20'; slider.oninput(); slider.onchange();
+  slider.onpointerdown(); tab='second'; slider.value = '20'; slider.oninput(); slider.onpointerup(); slider.onchange();
   assert.deepEqual(aims,[first]); // Changing the target cancels the drag and its preview.
   assert.equal(slider.value,'12');
   slider.value = '20'; slider.oninput(); slider.onchange();

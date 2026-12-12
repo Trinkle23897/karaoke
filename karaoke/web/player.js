@@ -433,6 +433,7 @@ export class Player {
     this.sources = [];
     this.anchor = null;
     this.signature = null;
+    this.loadAbort?.abort();
     this.pendingStart?.abort.abort();
     this.pendingStart = null;
     this.videoPreparation = null;
@@ -527,51 +528,44 @@ export class Player {
   }
 
   async load(entry, position = 0) {
-    const generation = this.loadGeneration = (this.loadGeneration || 0) + 1;
     const cached = this.matches(entry) ? this.stream : null;
-    if (!cached) this.clearFrame();
-    if (cached && !cached.signal.aborted) {
-      const stream = this.stream;
-      // All waiters need the same failure, even if it aborted this stream.
-      await this.loading;
-      if (generation !== this.loadGeneration || stream.signal.aborted) return;
-      try {
-        // During playback pump() advances the decoded window on the audio clock.
-        if (this.anchor !== null && stream.at(position)) return;
-        if (!stream.signal.aborted) await Promise.all([stream.prepare(position),
-          this.anchor === null ? videoReady(this.video, stream.signal, position) : Promise.resolve()]);
-      } catch (error) {
-        if (stream.signal.aborted) return;
-        if (generation === this.loadGeneration) { this.key = null; this.suspend(); }
-        throw error;
-      }
-      return;
+    if (!cached || cached.signal.aborted) {
+      if (!cached) this.clearFrame();
+      this.stop();
+      this.abort?.abort();
+      this.abort = new AbortController();
+      const {signal} = this.abort;
+      this.key = entry.id;
+      this.entry = entry;
+      this.ready = false;
+      this.videoPrepared = null;
+      this.ensureContext();
+      this.video.preload = 'auto';
+      this.video.src = entry.artifacts.mv;
+      this.video.load();
+      this.loadIntro(entry, signal);
+      this.stream = new StemStream(this.context, `/v1/jobs/${entry.job_id}/playback`, signal, () => this.pump(), cached, entry.playback_version);
     }
-    this.stop();
-    this.abort?.abort();
-    this.abort = new AbortController();
-    const {signal} = this.abort;
-    this.key = entry.id;
-    this.entry = entry;
-    this.ready = false;
-    this.videoPrepared = null;
-    this.ensureContext();
-    this.video.preload = 'auto';
-    this.video.src = entry.artifacts.mv;
-    this.video.load();
-    this.loadIntro(entry, signal);
-    this.stream = new StemStream(this.context, `/v1/jobs/${entry.job_id}/playback`, signal, () => this.pump(), cached, entry.playback_version);
-    this.loading = Promise.all([this.stream.prepare(position), videoReady(this.video, signal, position)]).then(() => {
+    // Share the manifest and overlapping audio windows, never a wait for
+    // another position. During playback pump() advances the window itself.
+    const stream = this.stream;
+    this.loadAbort?.abort();
+    if (this.anchor !== null && stream.at(position)) return;
+    this.loadAbort = new AbortController();
+    const {signal} = this.loadAbort;
+    try {
+      await Promise.all([stream.prepare(position, signal),
+        this.anchor === null ? videoReady(this.video, signal, position) : null]);
       if (signal.aborted) return;
       this.ready = true;
       this.clearFrame();
-    }).catch(error => {
-      if (signal.aborted) return;
-      this.key = null;
-      this.suspend();
+    } catch (error) {
+      // A failed manifest applies to every position. Once it is known,
+      // a cancelled wait cannot invalidate the active seek.
+      if (stream.signal.aborted || (signal.aborted && stream.info)) return;
+      if (!signal.aborted) { this.key = null; this.suspend(); }
       throw error;
-    });
-    return this.loading;
+    }
   }
 
   apply(state, clockOffset, owns = () => true) {

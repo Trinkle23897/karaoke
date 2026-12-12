@@ -144,41 +144,75 @@ def test_phone_tap_can_pause_before_a_late_next(pages, browser):
         assert playlist(owner) == (list('ABC'), [])
 
 
-@pytest.mark.parametrize('during_grant', [False, True])
-def test_reselecting_without_an_owner_expires_next(pages, during_grant):
-    owner, peer = pages
-    if during_grant:
-        # Pause delivery of the real transaction result after the old tab releases.
-        peer.evaluate("""() => {
-          const transaction = IDBDatabase.prototype.transaction;
-          IDBDatabase.prototype.transaction = function(...args) {
-            IDBDatabase.prototype.transaction = transaction;
-            const tx = transaction.apply(this, args);
-            tx.addEventListener('complete', event => {
-              event.stopImmediatePropagation();
-              window.finishGrant = () => tx.dispatchEvent(new Event('complete'));
-            }, {once:true});
-            return tx;
-          };
-        }""")
-        peer.locator('#next-song').click()
+# Delay publication of a real grant while the room can still send updates.
+DELAY_GRANT = """(() => {
+  const transaction = IDBDatabase.prototype.transaction;
+  IDBDatabase.prototype.transaction = function(...args) {
+    IDBDatabase.prototype.transaction = transaction;
+    const tx = transaction.apply(this, args);
+    tx.addEventListener('complete', event => {
+      event.stopImmediatePropagation();
+      window.finishGrant = () => tx.dispatchEvent(new Event('complete'));
+    }, {once:true});
+    return tx;
+  };
+})()"""
+
+
+def delay_grant(owner, peer, startup):
+    if startup:
+        owner.goto('about:blank')
+        peer.add_init_script(DELAY_GRANT)
+        peer.reload()
         peer.wait_for_function('!!window.finishGrant')
     else:
+        peer.evaluate(DELAY_GRANT)
+
+
+def reorder(page, order):
+    assert page.request.post('/v1/room/commands', data=dict(action='reorder', order=list(order))).ok
+    expect(page.locator('#now-title')).to_have_text(order[0])
+
+
+@pytest.mark.parametrize('when', ['held', 'handoff', 'startup', 'after_reselection'])
+def test_next_only_applies_to_the_selection_at_click_time(pages, when):
+    owner, peer = pages
+    if when == 'held':
         owner.goto('about:blank')
         peer.locator('#next-song').hover()
         peer.mouse.down()
+    else:
+        delay_grant(owner, peer, startup=when != 'handoff')
+        if when != 'after_reselection':
+            peer.locator('#next-song').click()
+        peer.wait_for_function('!!window.finishGrant')
     peer.wait_for_function('!JSON.parse(localStorage.karaokeBrowserPlayback).owner')
     for order in ('BAC', 'ABC'):
-        assert peer.request.post('/v1/room/commands', data=dict(action='reorder', order=list(order))).ok
-        expect(peer.locator('#now-title')).to_have_text(order[0])
-    if during_grant:
-        peer.evaluate('finishGrant()')
-    else:
+        reorder(peer, order)
+    if when == 'after_reselection':
+        peer.locator('#next-song').click()
+    if when == 'held':
         peer.mouse.up()
+    else:
+        peer.evaluate('finishGrant()')
     expect(peer.locator('#next-song')).to_be_enabled()
-    assert playlist(peer) == (list('ABC'), [])
+    assert playlist(peer) == (list('BC' if when == 'after_reselection' else 'ABC'), [])
     peer.locator('#play-toggle').click()
     peer.wait_for_function('document.querySelector("#video").currentTime > .1')
+
+
+@pytest.mark.parametrize('startup', [False, True])
+def test_play_on_a_new_selection_replaces_an_expired_next(pages, startup):
+    owner, peer = pages
+    delay_grant(owner, peer, startup)
+    peer.locator('#next-song').click()
+    peer.wait_for_function('!!window.finishGrant')
+    reorder(peer, 'BAC')
+    peer.locator('#play-toggle').click()
+    peer.evaluate('finishGrant()')
+    peer.wait_for_function('document.querySelector("#video").currentTime > .1')
+    expect(peer.locator('#now-title')).to_have_text('B')
+    assert playlist(peer) == (list('BAC'), [])
 
 
 def test_shortcut_does_not_retarget_mouse_release(pages):

@@ -109,29 +109,36 @@ async function command(action, extra = {}) {
   const sing = action === 'play' || (!owner && playback.state.playing && action !== 'pause');
   if (sing) enableSound(true); // Activation must happen inside the original gesture.
   if (owner) return localCommand(action, extra, true);
-  if (!handoff) {
-    const batch = handoff = {target:aim(), selection:playback.selectionKey, playing:state.playing, commands:[]};
-    batch.ready = claimPlayback({target, group}).then(claimed => {
-      if (handoff !== batch) return;
-      handoff = null;
-      if (claimed && batch.selection === playback.selectionKey) {
-        // Compare against the owner's final revisions once. Commands in this
-        // synchronous batch can change the selection themselves. Preserve
-        // play/pause intent and lead volume, but never retarget a song edit.
-        const revisions = playback.revisions;
-        for (const {action, extra, group, revision} of batch.commands) {
-          if (revision !== revisions[group]) continue;
-          if (playback.selectionKey !== batch.selection && !['play','pause','lead'].includes(action)) continue;
-          if (!localCommand(action, extra, true)) break;
-        }
-      }
-      updateTransport();
-    });
+  const gesture = {action, extra, group, revision:playback.revisions[group]};
+  if (handoff?.target === aim()) handoff.commands.push(gesture);
+  else {
+    const previous = handoff?.ready;
+    handoff = {target:aim(), selection:playback.selectionKey, playing:state.playing, commands:[gesture]};
+    handoff.ready = acceptHandoff(handoff, previous);
   }
-  if (handoff.target !== aim()) return null;
-  handoff.commands.push({action, extra, group, revision:playback.revisions[group]});
   updateTransport();
   return handoff.ready;
+}
+
+async function acceptHandoff(batch, previous) {
+  // A new selection replaces the old gestures. Let any pending grant
+  // commit or roll back before asking for another one.
+  if (previous) await previous;
+  if (handoff !== batch) return;
+  const claimed = tabs.owns(tabView.session) || await claimPlayback({batch});
+  if (handoff !== batch) return;
+  handoff = null;
+  if (claimed && batch.selection === playback.selectionKey) {
+    // Compare revisions once. If this batch itself changes songs, carry
+    // play/pause and lead volume forward, never a song-specific edit.
+    const revisions = playback.revisions;
+    for (const {action, extra, group, revision} of batch.commands) {
+      if (revision !== revisions[group]) continue;
+      if (playback.selectionKey !== batch.selection && !['play','pause','lead'].includes(action)) continue;
+      if (!localCommand(action, extra, true)) break;
+    }
+  }
+  updateTransport();
 }
 
 function enableSound(gesture = false) {
@@ -1678,7 +1685,9 @@ async function catchUpRoom() {
   toast('正在同步歌单，请稍后再试');
   return false;
 }
-async function claimPlayback({restore = false, idle = false, target, group}) {
+async function claimPlayback({restore = false, idle = false, batch}) {
+  const {extra, group} = batch?.commands[0] || {};
+  const target = extra?.target;
   const selection = playback.selectionKey, grant = handoffTarget(tabView, group);
   const stale = () => { toast(selection !== playback.selectionKey ? '歌曲已切换，请重新操作' : '播放状态已变化，请重新操作'); return false; };
   // Synchronize before interrupting the other tab. Its final handoff may
@@ -1686,12 +1695,15 @@ async function claimPlayback({restore = false, idle = false, target, group}) {
   const otherStream = tabView.owner && playback.cursor.stream && playback.cursor.stream !== events.instance;
   if (target && (otherStream || playback.needsRoom(events.room)) && !await catchUpRoom()) return false;
   try {
+    if (batch && handoff !== batch) return false;
     if (target && (target !== aim(group) || (tabView.owner && target !== grant))) return stale();
-    const preselection = idle || (!restore && !tabView.owner) ? playback.save() : null;
+    const preselection = idle || !tabView.owner ? () => playback.save() : null;
     // A selection can change after the old page releases and before the
     // database grants ownership. Never overwrite that view with the old one.
     const allowed = () => restore || selection === playback.selectionKey;
-    if (!await tabs.acquire({restore, preselection, group, target:grant, isRetired, allowed})) {
+    const claimed = await tabs.acquire({restore, preselection, group, target:grant, isRetired, allowed});
+    if (batch && handoff !== batch) return false;
+    if (!claimed) {
       if (target && (!allowed() || grant !== handoffTarget(tabs.read(), group))) return stale();
       if (target && events.room) toast('未能接管，请在原播放页操作');
       return false;

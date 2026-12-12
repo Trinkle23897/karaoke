@@ -265,7 +265,7 @@ test('leaving while a claim is waiting cancels it, and an unanswered request can
   assert.equal(first.owns(),true);
   globalThis.window.confirm=()=>true;
   assert.equal(await next.acquire({prompt:false}),false);
-  assert.equal(await next.acquire({preselection:next.read().playback}),false);
+  assert.equal(await next.acquire({preselection:()=>next.read().playback}),false);
   assert.equal(first.owns(),true);
   const claim=next.acquire();
   next.suspend({});
@@ -330,7 +330,7 @@ test('canceling a preview on either side of the pause keeps the original screen 
     assert.equal(owner.record.playback.position,9);
   }
   owner.suspend({...owner.record.playback, playing:true});
-  assert.equal(await peer.acquire({preselection:peer.read().playback}),true);
+  assert.equal(await peer.acquire({preselection:()=>peer.read().playback}),true);
   assert.equal(peer.record.playback.playing,false);
   assert.equal(peer.record.playback.position,9);
 });
@@ -1021,6 +1021,38 @@ test('a delayed manifest failure reaches the latest waiter and can be retried on
     await p.load(song,8);
     assert.ok(p.hasAudio(8));
   } finally { p.clear(); }
+});
+
+test('seeking during initial buffering uses the new window without waiting for the old one', async t => {
+  const p = setup(), entry = {...song, duration:80};
+  let fail, first, manifests = 0;
+  t.mock.method(globalThis, 'fetch', streamingFetch((url, {signal}) => {
+    if (url.endsWith('/playback')) manifests++;
+    if (url.endsWith('/lead_vocals/0')) {
+      first = signal;
+      return new Promise(resolve => { fail = () => resolve(new Response('', {status:404})); });
+    }
+  }));
+  await p.unlock();
+  const opening = p.load(entry);
+  await settled();
+  const seek = p.load(entry, 60);
+  try {
+    await settled();
+    assert.equal(first.aborted, true);
+    await seek;
+    assert.equal(manifests, 1);
+    await p.apply({...state, position:60}, clockOffset());
+    const sources = [...p.sources];
+    assert.ok(sources.length && sources[0].buffer.tag.includes('/7?'));
+    fail();
+    await opening;
+    assert.ok(p.hasAudio(60) && sources.every(source => !source.stopped));
+    assert.equal(p.video.currentTime, 60);
+  } finally {
+    p.clear(); fail();
+    await Promise.allSettled([opening, seek]);
+  }
 });
 
 test('interrupting initial pitch setup preserves the sound gesture, without scheduling by itself', async () => {

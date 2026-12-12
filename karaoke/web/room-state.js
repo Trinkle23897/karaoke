@@ -365,9 +365,15 @@ export class PlaybackTabs {
       const eligible = () => active() && (!this.record.owner || abandoned);
       const publish = () => {
         if (!eligible()) return false;
-        const playback = preselection || this.record.playback;
-        const silent = preselection || (restore && (saved === null || !this.raw));
-        return this.write(silent ? silentSelection(playback) : playback, {session});
+        let playback = this.record.playback;
+        if (restore || preselection) {
+          // Startup can share this grant with a click. Keep every change of
+          // selection seen while waiting, even if the queue head is back to A.
+          const latest = preselection?.() || playback;
+          const resume = restore && saved != null && this.raw && latest.room_id === playback.room_id;
+          playback = resume ? {...latest, playing:playback.playing} : silentSelection(latest);
+        }
+        return this.write(playback, {session});
       };
       if (!this.storage) return publish();
       let prior;

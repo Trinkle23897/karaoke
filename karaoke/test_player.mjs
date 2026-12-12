@@ -1300,7 +1300,11 @@ test('a browser waiting to sing starts the first ready song without arming anoth
   assert.equal(local.entry.id,'ready'); assert.equal(local.state.playing,true);
   assert.equal(other.state.playing,false);
   assert.equal(other.entry.id,pending.id);
-  assert.equal(local.entry.id,'ready');
+  const unclaimed = LocalPlayback.fromTab({owner:null,playback:local.save()});
+  assert.equal(unclaimed.reconcile(room).current_id,'ready');
+  assert.equal(unclaimed.state.playing,false);
+  assert.equal(unclaimed.reconcile({entries:[pending]}).current_id,pending.id);
+  assert.equal(unclaimed.nextFinish,undefined);
   local.command('pause',{},room.entries);
   room.entries[0]={...pending,status:'completed'};
   local.reconcile(room);

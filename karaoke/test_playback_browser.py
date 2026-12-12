@@ -37,12 +37,16 @@ def media(tmp_path_factory):
 
 
 @pytest.fixture
-def pages(tmp_path, media, browser):
+def pages(tmp_path, media, browser, request):
     app = create_app(tmp_path, version='test', worker_command=lambda _: pytest.fail('unexpected preparation'))
     store, room = app.state.store, app.state.room
     state = room.read()
     for title in 'ABC':
         job, _ = store.create(JobRequest(url=f'https://youtu.be/Test000000{title}', title=title), 'test')
+        state['entries'].append(dict(id=title, job_id=job['id']))
+        if title == getattr(request, 'param', None):
+            (store.root/'preparation.pause').touch()
+            continue
         artifacts = {}
         for key, path in media.items():
             data = path.read_bytes()
@@ -50,7 +54,6 @@ def pages(tmp_path, media, browser):
             artifacts[key] = dict(path=path.name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
         result = dict(artifacts=artifacts, duration_seconds=60, shared_preview_gain=1, title=title)
         store.update(job['id'], status='completed', result=result)
-        state['entries'].append(dict(id=title, job_id=job['id']))
     room.save(state)
 
     with socket.create_server(('127.0.0.1', 0)) as sock:
@@ -219,6 +222,23 @@ def test_every_step_and_toggle_counts_during_one_handoff(pages):
     expect(owner.locator('#lead-value')).to_have_text('0%')
     saved = peer.evaluate('JSON.parse(localStorage.karaokeBrowserPlayback).playback')
     assert not saved['playing']
+    assert playlist(peer) == (list('ABC'), [])
+
+
+@pytest.mark.parametrize('pages', ['A'], indirect=True)
+def test_handoff_before_first_output_keeps_the_ready_song(pages):
+    owner, peer = pages
+    # B can play before A. The old screen is still waiting for its audio.
+    owner.route('**/playback?*', lambda route: route.fulfill(status=503, headers={'Retry-After':'60'}))
+    with owner.expect_request('**/playback?*'):
+        owner.locator('#play-toggle').click()
+    expect(peer.locator('#now-title')).to_have_text('B')
+    peer.bring_to_front()
+    peer.locator('#lead-toggle').click()
+    expect(owner.locator('#lead-value')).to_have_text('100%')
+    peer.wait_for_function('document.querySelector("#video").currentTime > .1')
+    expect(peer.locator('#now-title')).to_have_text('B')
+    assert owner.locator('#video').evaluate('video => video.paused')
     assert playlist(peer) == (list('ABC'), [])
 
 

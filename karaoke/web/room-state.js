@@ -204,6 +204,14 @@ export function handoffTarget(record, group = 'transport', local) {
   return group === 'transport' ? target : `${target}:${(local || record.playback).revisions?.transport || 0}`;
 }
 
+// Releasing a tab silences it. A ready song already chosen for playback
+// retains its position even if its first sample hasn't arrived.
+function silentSelection(playback) {
+  const paused = {...playback, playing:false};
+  if (playback.playing && playback.entry?.status === 'completed') paused.positioned = true;
+  return paused;
+}
+
 export class PlaybackTabs {
   constructor(storage, id, tabStorage, {grant = grantPlayback, key = playbackKey} = {}) {
     this.storage = storage; this.id = id; this.key = key;
@@ -359,7 +367,7 @@ export class PlaybackTabs {
         if (!eligible()) return false;
         const playback = preselection || this.record.playback;
         const silent = preselection || (restore && (saved === null || !this.raw));
-        return this.write(silent ? {...playback, playing:false} : playback, {session});
+        return this.write(silent ? silentSelection(playback) : playback, {session});
       };
       if (!this.storage) return publish();
       let prior;
@@ -416,7 +424,7 @@ export class LocalPlayback {
   // Unclaimed screens can preselect but cannot resume or publish. Keep the
   // same view until the saved record changes, including across A -> B -> A.
   static fromTab({owner, playback}) {
-    return new LocalPlayback(owner ? playback : {...playback, playing:false});
+    return new LocalPlayback(owner ? playback : silentSelection(playback));
   }
   constructor(saved = {}) {
     this.entry = saved?.entry?.id && saved.entry.job_id ? saved.entry : null;

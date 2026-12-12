@@ -336,8 +336,9 @@ export class PlaybackTabs {
       !record.playback.playing && playbackTarget(record) === paused ? paused : false;
   }
   acquire({restore = false, preselection, group, target = handoffTarget(this.read(), group), isRetired,
-    signal, prompt = true, allowed = () => true} = {}) {
+    signal, prompt = true, allowIsolated = this.key === playbackKey, allowed = () => true} = {}) {
     if (signal?.aborted || !allowed()) return Promise.resolve(false);
+    if (!this.storage && !allowIsolated) return Promise.resolve(false);
     const current = this.read(), expectedSession = current.session, saved = this.suspendedSession;
     if (handoffTarget(current, group) !== target || (preselection && current.owner)) return Promise.resolve(false);
     if (this.claiming) return this.claiming;
@@ -398,7 +399,9 @@ export class PlaybackTabs {
       } catch (error) {
         if (prior !== undefined || this.raw || !eligible()) throw error;
       }
-      // Storage is disabled altogether. Operate silently until a local tap.
+      // A failed first write is no reason to isolate just the preview. It
+      // can play without shared storage only if the screen already does.
+      if (!allowIsolated) return false;
       this.storage = null;
       this.record.playback.playing = false;
       return publish();

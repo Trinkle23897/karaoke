@@ -42,7 +42,7 @@ def pages(tmp_path, media, browser, request):
     store, room = app.state.store, app.state.room
     state = room.read()
     for title in 'ABC':
-        job, _ = store.create(JobRequest(url=f'https://youtu.be/Test000000{title}', title=title), 'test')
+        job, _ = store.create(JobRequest(url=f'https://www.youtube.com/watch?v=Test000000{title}', title=title), 'test')
         state['entries'].append(dict(id=title, job_id=job['id']))
         if title == getattr(request, 'param', None):
             (store.root/'preparation.pause').touch()
@@ -408,6 +408,19 @@ def test_old_listen_cannot_stop_a_newer_preview(pages, when):
     assert not peer.locator('#preview-player video').evaluate('v => v.paused')
 
 
+def reject_next_audition_write(page):
+    page.evaluate("""() => {
+        const write = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(key, value) {
+            if (key === 'karaokeAudition') {
+                Storage.prototype.setItem = write;
+                throw new Error('storage unavailable');
+            }
+            return write.call(this, key, value);
+        };
+    }""")
+
+
 @pytest.mark.parametrize('same_page', [False, True])
 def test_preview_can_restart_after_a_rejected_release(pages, same_page):
     first, peer = pages
@@ -416,16 +429,7 @@ def test_preview_can_restart_after_a_rejected_release(pages, same_page):
     button.click()
     first.wait_for_function('document.querySelector("#preview-player video").currentTime > .1')
     session = first.evaluate('JSON.parse(localStorage.karaokeAudition).session')
-    first.evaluate("""() => {
-        const write = Storage.prototype.setItem;
-        Storage.prototype.setItem = function(key, value) {
-            if (key === 'karaokeAudition' && !JSON.parse(value).owner) {
-                Storage.prototype.setItem = write;
-                throw new Error('storage unavailable');
-            }
-            return write.call(this, key, value);
-        };
-    }""")
+    reject_next_audition_write(first)
     button.click()
     assert first.locator('#preview-player video').evaluate('v => v.paused')
     page = first if same_page else peer
@@ -455,16 +459,39 @@ def test_canceling_a_pending_preview_does_not_stop_the_song(pages):
     assert playlist(owner) == (list('ABC'), [])
 
 
-def test_successful_preview_retry_clears_the_error(pages):
+@pytest.mark.parametrize('fault', ['media', 'storage'])
+def test_successful_preview_retry_clears_the_error(pages, fault):
     _, page = pages
     page.locator('[data-entry="C"] .entry-title button').click()
-    page.route('**/playback?*', lambda route: route.fulfill(status=404), times=1)
+    if fault == 'storage':
+        page.set_viewport_size(dict(width=667, height=375))
+        reject_next_audition_write(page)
+    else:
+        page.route('**/playback?*', lambda route: route.fulfill(status=404), times=1)
     button = page.locator('.preview-controls button').first
     button.click()
-    expect(page.locator('#preview-error')).to_be_visible()
-    assert not page.evaluate('JSON.parse(localStorage.karaokeAudition).owner')
+    expect(page.locator('#preview-error')).to_be_in_viewport(ratio=1)
+    assert not page.evaluate('JSON.parse(localStorage.getItem("karaokeAudition"))?.owner')
     button.click()
     page.wait_for_function('document.querySelector("#preview-player video").currentTime > .1')
     expect(page.locator('#preview-error')).to_be_hidden()
     page.get_by_role('slider', name='预览进度').press('End')
+    assert not page.evaluate('JSON.parse(localStorage.karaokeAudition).owner')
+
+
+@pytest.mark.parametrize('pages', ['C'], indirect=True)
+def test_landscape_embed_shows_storage_error_and_allows_retry(pages):
+    _, page = pages
+    page.route('https://www.youtube.com/embed/**', lambda route: route.fulfill(content_type='text/html', body='preview'))
+    page.locator('[data-entry="C"] .entry-title button').click()
+    page.set_viewport_size(dict(width=667, height=375))
+    reject_next_audition_write(page)
+    listen = page.get_by_role('button', name='打开预览')
+    listen.click()
+    expect(page.locator('#preview-error')).to_be_in_viewport(ratio=1)
+    listen.click()
+    expect(page.locator('#preview-player iframe')).to_be_visible()
+    expect(page.locator('#preview-error')).to_be_hidden()
+    expect(page.locator('#preview-add')).to_be_in_viewport(ratio=1)
+    page.locator('#close-preview').click()
     assert not page.evaluate('JSON.parse(localStorage.karaokeAudition).owner')

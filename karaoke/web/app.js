@@ -717,7 +717,7 @@ async function addVideo(song, {title, repeat = false} = {}) {
   if (queued) return;
   const key = queueKey(song);
   addingVideos.add(key); updateAddButtons();
-  $('preview-error').hidden = true;
+  if (song === previewSong) previewError();
   try {
     const cached = libraryBySource.get(key);
     const previous = new Set(state.entries.map(entry => entry.id));
@@ -731,9 +731,8 @@ async function addVideo(song, {title, repeat = false} = {}) {
     const position = added ? updated.entries.findIndex(entry => entry.id === added.id)+1 : queuePosition(song, updated.entries);
     toast(`已点${position ? ` · 第${position}首` : ''}`, updated.entries[position-1]);
   } catch (error) {
-    toast(error.message);
-    $('preview-error').textContent = error.message;
-    $('preview-error').hidden = false;
+    if (song === previewSong) previewError(error.message);
+    else toast(error.message);
   } finally { addingVideos.delete(key); updateAddButtons(); }
 }
 
@@ -750,10 +749,15 @@ function showQueuedSong(id) {
 }
 
 let cachedPreview = null, previewAbort;
+function previewError(message = '') {
+  $('preview-error').textContent = message;
+  $('preview-error').hidden = !message;
+}
 // Audition only lends this browser's audio output. In particular a remote
 // never writes the performance, enables the display or takes its controls.
 const audition = new PlaybackTabs(browserStorage('localStorage'), pageId, null, {key:'karaokeAudition'});
 const previewTarget = (song = sharedSong().target, session = audition.read().session) => `${session}/${song}`;
+const previewStorageError = '无法保存试听状态，请检查浏览器存储后重试';
 function sharedSong() {
   try {
     const record = tabs ? tabs.read() : JSON.parse(localStorage.getItem(playbackKey));
@@ -766,16 +770,13 @@ function releaseAudition() {
   $('preview-player').querySelector('iframe')?.remove();
   return !audition.owns() || audition.suspend({});
 }
-async function claimAudition(signal, prompt, allowed) {
+function claimAudition(signal, prompt, allowed) {
   audition.listen(() => {
     const released = releaseAudition();
     syncPreview();
     return released;
   });
-  try {
-    if (await audition.acquire({signal, prompt, allowed}) && (audition.storage || (tabs && !tabs.storage))) return true;
-  } catch { /* Stay silent if the previous audition couldn't release output. */ }
-  return false;
+  return audition.acquire({signal, prompt, allowed, allowIsolated:tabs?.storage === null}).catch(() => false);
 }
 async function acquirePreviewAudio(transfer, at, {signal = previewAbort.signal, prompt = true, unlocked}) {
   // Don't pause a song before sound is usable, or displace an audition
@@ -787,7 +788,7 @@ async function acquirePreviewAudio(transfer, at, {signal = previewAbort.signal, 
   if (signal.aborted || at !== previewTarget(target, session) || transfer !== current.singing) return null;
   // A failed release can leave this tab listed after output stopped.
   if (audition.owns() && !audition.suspend({})) {
-    toast('无法保存试听状态，请检查浏览器存储后重试');
+    previewError(previewStorageError);
     return null;
   }
   if (transfer) {
@@ -795,7 +796,7 @@ async function acquirePreviewAudio(transfer, at, {signal = previewAbort.signal, 
     const paused = tabs.owns() ? localCommand('pause', {}, true) && aim() :
       await tabs.pauseOwner(target, signal).catch(() => false);
     if (!paused || signal.aborted) {
-      if (!signal.aborted) toast('演唱未暂停，请在播放页确认后再试');
+      if (!signal.aborted) previewError('演唱未暂停，请在播放页确认后再试');
       return null;
     }
     target = paused;
@@ -805,7 +806,7 @@ async function acquirePreviewAudio(transfer, at, {signal = previewAbort.signal, 
     return !signal.aborted && session === audition.read().session && !song.singing && target === song.target;
   };
   if (!await claimAudition(signal, prompt, allowed)) {
-    if (allowed()) toast('请先关闭其他页面的试听，再试一次');
+    if (allowed()) previewError(audition.read().owner ? '请先关闭其他页面的试听，再试一次' : previewStorageError);
     return null;
   }
   const grant = audition.record.session;
@@ -823,13 +824,11 @@ function previewVideo(song) {
   $('preview-title').textContent = song.title;
   $('preview-source').href = song.url;
   $('preview-source').textContent = '在原站观看 ↗';
-  $('preview-error').hidden = true;
+  previewError();
   const cached = libraryBySource.get(queueKey(song));
   if (cached?.status === 'completed' && cached.job_id) {
-    cachedPreview = mountPreview($('preview-player'), cached, previewTarget, acquirePreviewAudio, error => {
-      $('preview-error').textContent = error?.message || '';
-      $('preview-error').hidden = !error;
-    });
+    cachedPreview = mountPreview($('preview-player'), cached, previewTarget, acquirePreviewAudio,
+      error => previewError(error?.message));
   }
   syncPreview();
   updateAddButtons();
@@ -847,8 +846,7 @@ function syncPreview() {
   const container = $('preview-player');
   const source = previewURL(previewSong, location.origin);
   if (!source) {
-    $('preview-error').textContent = '这个来源没有嵌入预览，可在原站观看';
-    $('preview-error').hidden = false;
+    previewError('这个来源没有嵌入预览，可在原站观看');
     return;
   }
   // An embedded player controls its own audio. Mount it only in the tab
@@ -861,6 +859,7 @@ function syncPreview() {
     container.replaceChildren(button);
     bindPreviewButton(button, previewTarget, () => button.transfer, async (transfer, at, event) => {
       if (!button.isConnected) return;
+      previewError();
       const active = await acquirePreviewAudio(transfer, at, {prompt:event.isTrusted});
       if (!active?.() || !button.isConnected) return;
       const iframe = document.createElement('iframe');

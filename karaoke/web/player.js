@@ -2,45 +2,87 @@
 import {createPitchShift} from './pitch-shift.js';
 import {StemStream} from './stem-stream.js';
 
-export function bindSongButton(button, current, act) {
-  let pressed, lastTap = -Infinity;
-  button.onpointerdown = () => { pressed = current(); };
-  button.onkeydown = event => { if (event.repeat && event.key === 'Enter') event.preventDefault(); };
+// Pointer and Space clicks arrive on release. Keep the offer from the press.
+// Enter, shortcuts and assistive clicks without a press use the current offer.
+export function bindAimedButton(button, act, aim, press = () => {}) {
+  const capture = event => ({target:aim(), value:press(event)});
+  let pointer, space;
+  button.onpointerdown = event => { if (event?.isPrimary !== false) pointer = capture(event); };
+  button.onpointercancel = event => { if (event?.isPrimary !== false) pointer = null; };
+  button.onkeydown = event => {
+    if (event.repeat && event.key === 'Enter') event.preventDefault();
+    if (!event.repeat && event.code === 'Space') space = capture(event);
+  };
+  button.onkeyup = event => { if (space && event.code === 'Space') space.released = true; };
+  button.onfocusout = () => { space = null; };
   button.onclick = event => {
-    const song = current();
-    const target = event.detail && pressed ? pressed : song;
-    pressed = null;
-    if (button.disabled || !target || target.id !== song?.id) return;
+    let held;
+    if (event.detail) {
+      // WebKit can deliver a touch release as a mouse click with a different ID.
+      held = pointer;
+      pointer = null;
+    } else if (event.isTrusted && space?.released) {
+      held = space;
+      space = null;
+    }
+    const {target, value} = held || capture(event);
+    act(event, target, value);
+  };
+}
+
+// Both screens step from the displayed value without waiting for sound or an acknowledgement.
+export function stepPitch(state, step) {
+  return Math.max(-6, Math.min(6, (state.pitch_semitones || 0) + step));
+}
+
+export function leadLevel({levels, lead_restore}, step = 0) {
+  const value = levels.lead_vocals;
+  if (!step) return value > 0 ? 0 : lead_restore;
+  return Math.max(0, Math.min(1, (Math.round(value * 100) + step) / 100));
+}
+
+// A song button acts only on the song it was pressed on, once per tap.
+export function bindSongButton(button, current, act, aim = () => undefined) {
+  let lastTap = -Infinity;
+  bindAimedButton(button, (event, at, target) => {
+    if (button.disabled || !target || target.id !== current()?.id) return;
     if (event.detail) {
       // Touch browsers can report two taps as separate single clicks.
       const repeated = event.detail > 1 || event.timeStamp - lastTap < 350;
       lastTap = event.timeStamp;
       if (repeated) return;
     }
-    act(target);
-  };
+    act(target, at);
+  }, aim, current);
 }
 
 // The slider can outlive a song. Commit only to the entry the user grabbed.
-export function bindSeek(input, currentId, refresh, commit) {
-  let gesture;
-  const dragging = () => Boolean(gesture && gesture.id === currentId());
+export function bindSeek(input, currentId, refresh, commit, aim = () => undefined) {
+  let pointer, gesture;
+  const dragging = () => Boolean(gesture && gesture.id === currentId() && gesture.aim === aim());
   const cancel = () => { gesture = null; refresh(); };
-  input.onpointerdown = () => { gesture = {id:currentId()}; };
+  const grab = () => ({id:currentId(), aim:aim()});
+  input.onpointerdown = () => { gesture = pointer = grab(); };
+  // Release can omit change. The next key needn't wait for the cleanup timer.
+  input.onkeydown = () => { if (!pointer) gesture = null; };
   input.oninput = () => {
-    gesture ??= {id:currentId()}; // Keyboard and assistive input.
+    // A blur or a keyboard change can finish an input while the thumb is
+    // still held. Further movement still belongs to the original press.
+    gesture ??= pointer || grab();
     refresh();
   };
   input.onchange = () => {
     if (!dragging()) return cancel();
-    const {id} = gesture;
+    const {id, aim:at} = gesture;
     gesture = null;
-    commit(Number(input.value), id);
+    commit(Number(input.value), id, at);
   };
-  input.onpointercancel = input.onblur = cancel;
-  input.onpointerup = () => {
+  input.onblur = cancel;
+  input.onpointercancel = () => { pointer = null; cancel(); };
+  input.onpointerup = input.onlostpointercapture = () => {
     // Tapping the existing position may release the thumb without a change.
-    const released = gesture;
+    const released = pointer;
+    pointer = null;
     setTimeout(() => { if (released && released === gesture) cancel(); }, 0);
   };
   return dragging;
@@ -49,13 +91,22 @@ export function bindSeek(input, currentId, refresh, commit) {
 function videoReady(video, signal, position) {
   return new Promise((resolve, reject) => {
     const events = ['loadedmetadata', 'loadeddata', 'canplay', 'seeked'];
-    let positioned = false;
+    let positioned = false, wake;
     const finish = error => {
       clearTimeout(timer);
+      clearTimeout(wake);
       events.forEach(name => video.removeEventListener(name, check));
       video.removeEventListener('error', failed);
       signal.removeEventListener('abort', aborted);
       error ? reject(error) : resolve();
+    };
+    // WebKit can wait for playback to finish a buffered seek on a paused
+    // video. Wake the muted decoder once, then keep waiting for the frame.
+    const wakeDecoder = () => {
+      if (!video.seeking || !video.paused || !video.muted || Math.abs(video.currentTime - position) > .04) return;
+      if (video.readyState < 3) { wake = null; return; } // Wait for canplay.
+      video.play().catch(() => {}); // The immediate pause can abort this play.
+      video.pause();
     };
     const check = () => {
       if (video.readyState >= 1 && !positioned) {
@@ -63,6 +114,7 @@ function videoReady(video, signal, position) {
         if (Math.abs(video.currentTime - position) > .04) video.currentTime = position;
       }
       if (video.readyState >= 2 && !video.seeking) finish();
+      else if (video.seeking && video.readyState >= 3) wake ??= setTimeout(wakeDecoder, 1000);
     };
     const failed = () => finish(new Error('视频加载失败，请重试'));
     const aborted = () => finish();
@@ -84,10 +136,8 @@ export class Player {
     this.onTick = onTick;
     this.onEnd = onEnd;
     this.sources = [];
-    this.volume = 1;
     this.anchor = null;
     this.unlocked = false;
-    this.mode = 'karaoke';
     this.levels = {instrumental:1, backing_vocals:1, lead_vocals:0};
     this.pitch = 0;
     this.pitchFactory = pitchFactory;
@@ -117,7 +167,7 @@ export class Player {
           if (this.videoRun === run) this.failPlayback(error, position);
         });
       }
-      if (position >= this.entry.duration - 0.025) {
+      if (position > this.startPosition && position >= this.entry.duration - 0.025) {
         const id = this.entry.id;
         this.onTick(position);
         this.stop();
@@ -134,6 +184,11 @@ export class Player {
       ? Math.min(100, Math.max(1, (this.audibleWhen - this.outputTime()) * 1000)) : 100);
   }
 
+  outputStart(song, startedAt) {
+    return this.videoRun && this.matches(song) && this.startedAt === startedAt && this.position() > this.startPosition
+      ? this.videoRun.outputStart : null;
+  }
+
   outputTime() {
     // Keep visuals on the clock that actually schedules audio. Some WebKit
     // devices report a fresh getOutputTimestamp() with a nearly frozen time,
@@ -144,6 +199,7 @@ export class Player {
 
   position(outputTime) {
     if (this.anchor === null) return null;
+    if (this.pendingStart) return this.pendingStart.position;
     const elapsed = (outputTime ?? this.outputTime()) - this.anchor;
     // Negative time displays the opening count-in. A seek/resume stays at
     // the requested position until the first scheduled sample reaches output.
@@ -196,18 +252,20 @@ export class Player {
     this.waitForMedia(position);
   }
 
-  waitForMedia(position) {
+  waitForMedia(position, error) {
     const startedAt = this.startedAt;
+    const run = this.videoRun || this.pendingStart;
+    if (run && !run.owns()) return this.clear();
     position = Math.max(0, Math.min(position, this.position() ?? position));
     this.stop();
     this.onTick(position);
-    this.onBuffering?.(position, startedAt);
+    if (error) this.onError?.(error);
+    else this.onBuffering?.(position, startedAt);
   }
 
   failPlayback(error, position) {
-    this.unlocked = false;
-    this.waitForMedia(position);
-    this.onError?.(error);
+    if (this.context.state !== 'running') this.unlocked = false;
+    this.waitForMedia(position, error);
   }
 
   prepareVideo(position, signal = this.abort.signal) {
@@ -241,29 +299,36 @@ export class Player {
   }
 
   async startVideo(pending) {
+    const active = () => {
+      if (this.pendingStart !== pending) return false;
+      if (pending.owns()) return true;
+      this.clear();
+      return false;
+    };
     try {
       if (this.unlocked) await this.resumeAudio();
-      if (this.pendingStart !== pending) return;
-      // Normal startup primes before the room's ready command. Also protect
-      // direct seek/resume callers before scheduling any audio.
+      if (!active()) return;
       await this.prepareVideo(pending.position, pending.abort.signal);
-      if (this.pendingStart !== pending) return;
+      if (!active()) return;
       if (this.pitchChain?.prepare) await this.pitchChain.prepare(this.stream, pending.position, this.levels);
-      if (this.pendingStart !== pending) return;
-      if (this.context.state !== 'running') throw new Error('声音尚未启动，请点播放重试');
+      if (!active()) return;
+      if (this.context.state !== 'running') return this.waitForMedia(pending.position);
       this.pendingStart = null;
       this.videoRun = pending;
       this.videoPending = true;
-      this.audibleWhen = this.context.currentTime + Math.max(pending.when - this.outputTime(),
-        .02 + (this.pitchChain?.latency || 0));
+      // Preparation must not consume the opening count-in. Report one fixed
+      // wall-clock start including device latency, never a new estimate on every tick.
+      this.audibleWhen = this.context.currentTime + Math.max(pending.delay, .02 + (this.pitchChain?.latency || 0));
       this.anchor = this.audibleWhen - pending.position;
+      pending.outputStart = Date.now()/1000 + (this.audibleWhen - this.outputTime());
       this.lastVideoTime = this.video.currentTime;
       this.lastVideoAdvance = this.context.currentTime;
       this.pump();
+      if (this.videoRun !== pending) return;
       this.pitchChain?.start?.(this.audibleWhen);
       this.tick();
     } catch (error) {
-      if (this.pendingStart !== pending) return;
+      if (this.pendingStart !== pending && this.videoRun !== pending) return;
       this.failPlayback(error, pending.position);
     }
   }
@@ -279,9 +344,11 @@ export class Player {
         if (this.context.state === 'closed') this.failPlayback(new Error('声音设备已关闭，请刷新播放页'), position);
         else this.waitForMedia(position);
       }
+      // A pause during an interruption leaves no media ticks to report that sound is back.
+      this.onSoundChange?.();
     };
     this.master = this.context.createGain();
-    this.master.gain.value = this.volume;
+    this.master.gain.value = 1;
     this.master.connect(this.context.destination);
     this.gains = [0, 1, 2].map(() => {
       const gain = this.context.createGain();
@@ -318,11 +385,11 @@ export class Player {
     // iOS otherwise treats Web Audio as ambient audio, which the ringer switch mutes.
     try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* Optional API. */ }
     this.ensureContext();
-    this.unlocked = false;
     await this.context.resume();
+    if (this.context.state !== 'running') throw new Error('声音尚未启动，请点播放重试');
+    // An interruption while the processor is loading must not revoke this gesture.
     await this.preparePitch();
-    this.unlocked = this.context.state === 'running';
-    if (!this.unlocked) throw new Error('声音尚未启动，请点播放重试');
+    this.unlocked = !this.disposed;
   }
 
   preparePitch() {
@@ -346,16 +413,6 @@ export class Player {
     this.pitchChain?.setPitch(this.pitch);
   }
 
-  setVolume(value) {
-    this.volume = value;
-    if (this.master) this.master.gain.setTargetAtTime(value, this.context.currentTime, 0.02);
-  }
-
-  setMix(mode) {
-    this.mode = mode;
-    this.setLevels({instrumental:1, backing_vocals:mode === 'instrumental' ? 0 : 1, lead_vocals:mode === 'original' ? 1 : 0});
-  }
-
   setLevels(levels) {
     for (const name of ['instrumental', 'backing_vocals', 'lead_vocals']) {
       if (Number.isFinite(levels[name])) this.levels[name] = Math.min(1, Math.max(0, levels[name]));
@@ -376,8 +433,10 @@ export class Player {
     this.sources = [];
     this.anchor = null;
     this.signature = null;
+    this.loadAbort?.abort();
     this.pendingStart?.abort.abort();
     this.pendingStart = null;
+    this.videoPreparation = null;
     this.videoRun = null;
     if (this.videoFrameRequest != null) this.video.cancelVideoFrameCallback(this.videoFrameRequest);
     this.videoFrameRequest = null;
@@ -463,61 +522,55 @@ export class Player {
     } catch { /* Optional metadata must not prevent playback. */ }
   }
 
-  introSkipTarget(position) {
+  introSkipTarget(position = this.position()) {
     return Number.isFinite(this.introStart) && Number.isFinite(position) &&
       this.introStart >= 5 && position >= 0 && position < this.introStart ? this.introStart : null;
   }
 
   async load(entry, position = 0) {
-    const generation = this.loadGeneration = (this.loadGeneration || 0) + 1;
     const cached = this.matches(entry) ? this.stream : null;
-    if (!cached) this.clearFrame();
-    if (cached && !cached.signal.aborted) {
-      const stream = this.stream;
-      try {
-        await this.loading;
-        // During playback pump() advances the decoded window on the audio clock.
-        if (this.anchor !== null && stream.at(position)) return;
-        if (!stream.signal.aborted) await Promise.all([stream.prepare(position),
-          this.anchor === null ? videoReady(this.video, stream.signal, position) : Promise.resolve()]);
-      } catch (error) {
-        if (stream.signal.aborted) return;
-        if (generation === this.loadGeneration) { this.key = null; this.suspend(); }
-        throw error;
-      }
-      return;
+    if (!cached || cached.signal.aborted) {
+      if (!cached) this.clearFrame();
+      this.stop();
+      this.abort?.abort();
+      this.abort = new AbortController();
+      const {signal} = this.abort;
+      this.key = entry.id;
+      this.entry = entry;
+      this.ready = false;
+      this.videoPrepared = null;
+      this.ensureContext();
+      this.video.preload = 'auto';
+      this.video.src = entry.artifacts.mv;
+      this.video.load();
+      this.loadIntro(entry, signal);
+      this.stream = new StemStream(this.context, `/v1/jobs/${entry.job_id}/playback`, signal, () => this.pump(), cached, entry.playback_version);
     }
-    this.stop();
-    this.abort?.abort();
-    this.abort = new AbortController();
-    const {signal} = this.abort;
-    this.key = entry.id;
-    this.entry = entry;
-    this.ready = false;
-    this.videoPrepared = null;
-    this.ensureContext();
-    this.video.preload = 'auto';
-    this.video.src = entry.artifacts.mv;
-    this.video.load();
-    this.loadIntro(entry, signal);
-    this.stream = new StemStream(this.context, `/v1/jobs/${entry.job_id}/playback`, signal, () => this.pump(), cached, entry.playback_version);
-    this.loading = Promise.all([this.stream.prepare(position), videoReady(this.video, signal, position)]).then(() => {
+    // Share the manifest and overlapping audio windows, never a wait for
+    // another position. During playback pump() advances the window itself.
+    const stream = this.stream;
+    this.loadAbort?.abort();
+    if (this.anchor !== null && stream.at(position)) return;
+    this.loadAbort = new AbortController();
+    const {signal} = this.loadAbort;
+    try {
+      await Promise.all([stream.prepare(position, signal),
+        this.anchor === null ? videoReady(this.video, signal, position) : null]);
       if (signal.aborted) return;
       this.ready = true;
       this.clearFrame();
-    }).catch(error => {
-      if (signal.aborted) return;
-      this.key = null;
-      this.suspend();
+    } catch (error) {
+      // A failed manifest applies to every position. Once it is known,
+      // a cancelled wait cannot invalidate the active seek.
+      if (stream.signal.aborted || (signal.aborted && stream.info)) return;
+      if (!signal.aborted) { this.key = null; this.suspend(); }
       throw error;
-    });
-    return this.loading;
+    }
   }
 
-  apply(state, clockOffset) {
+  apply(state, clockOffset, owns = () => true) {
     this.setPitch(state.pitch_semitones || 0);
-    if (state.levels) this.setLevels(state.levels);
-    else this.setMix(state.mix);
+    this.setLevels(state.levels);
     if (!this.ready || this.entry?.id !== state.current_id) return;
     const position = Math.min(this.entry.duration, state.position);
     if (!state.playing || !state.started_at || !this.unlocked) {
@@ -538,7 +591,7 @@ export class Player {
     this.anchor = this.audibleWhen - position;
     this.nextWindow = this.stream.index(position);
     this.scheduledUntil = position;
-    const pending = this.pendingStart = {position, when:this.audibleWhen, abort:new AbortController()};
+    const pending = this.pendingStart = {position, delay, owns, abort:new AbortController()};
     this.tick();
     return this.startVideo(pending);
   }
@@ -547,6 +600,7 @@ export class Player {
 
   pump() {
     if (this.anchor === null || !this.ready || this.pendingStart) return;
+    if (this.videoRun && !this.videoRun.owns()) return this.clear();
     const stream = this.stream;
     const position = Math.max(this.startPosition, this.outputTime() - this.anchor);
     // Keep the window still reaching the speakers available to playback updates.

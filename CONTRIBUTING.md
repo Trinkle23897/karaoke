@@ -21,14 +21,20 @@ npm run lint
 
 Ruff 检查自有 Python 代码的错误、导入顺序和现代 Python 写法；ty 检查整个 `karaoke/`，包括算法、工具和测试；ESLint 检查前端 JavaScript、测试和自身配置。工具版本已固定，第三方源码和生成文件不纳入检查。类型问题优先补准数据边界；只有第三方声明不准确或必要的运行时替换，才在具体行注明原因并局部忽略。
 
-完整回归命令：
+运行单元和服务测试。
 
 ```sh
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=karaoke .venv/bin/python -m pytest -q karaoke/test_api.py karaoke/test_room.py karaoke/test_algorithms.py
 npm test
 ```
 
-测试需要主环境依赖和 SOFA / pyopenjtalk 发音字典，不需要歌曲库、模型权重或 API key。CI 运行同一套 lint、类型检查、行为测试及空数据启动检查。
+播放器还有一组浏览器回归，用临时房间和静音媒体检查接管、遥控、试听和待唱。macOS 首次运行前用 `.venv/bin/python -m playwright install webkit` 安装测试浏览器。Linux 使用已安装的 Google Chrome。
+
+```sh
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest -q karaoke/test_playback_browser.py
+```
+
+测试需要主环境依赖和 SOFA / pyopenjtalk 发音字典，不需要歌曲库、模型权重或 API key。CI 运行以上检查，并验证空数据启动。
 
 ## 文档写法
 

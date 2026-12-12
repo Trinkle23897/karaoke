@@ -20,7 +20,7 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 网页使用 `GET /v1/room/events` 的 SSE 长连接，不轮询。初次连接和漏过更新时收到 `room` 完整快照；连续更新收到 `room_patch`。同一次状态变化共用一次快照读取和 JSON 编码。
 
-完整快照带 `stream`（服务实例标识）和 `sequence`（推送序号，区别于命令的 `revision`）。补丁带同一 `stream`、`base`、`sequence`、`changes` 和 `collections`。`changes` 替换顶层字段。`entries`、`history`、`library` 按 ID 提供 `upsert`、`remove`。已唱记录只在开头新增时，`history.prepend` 为 `true`，把 `upsert` 中的记录按给定顺序插到原列表前面。其他顺序变化附完整 ID 列表 `order`。包含重复 ID 的旧列表直接整体替换。客户端只有持有同一流的 `base` 才应用补丁，否则重连取完整快照。`server_time` 和本连接的 `playback_entry` 随每帧发送，不放进共享缓存。慢连接只保留一次更新通知，不累积补丁队列。每份共享快照的待唱列表和曲库复用同一批任务记录，目录信息只读取一次。
+HTTP 和 SSE 的房间快照共用 `stream`（服务实例标识）和 `sequence`（快照序号）。命令的 `revision` 相同时，按同一实例的 `sequence` 判断准备进度的新旧。补丁带同一 `stream`、`base`、`sequence`、`changes` 和 `collections`。`changes` 替换顶层字段。`entries`、`history`、`library` 按 ID 提供 `upsert`、`remove`。已唱记录只在开头新增时，`history.prepend` 为 `true`，把 `upsert` 中的记录按给定顺序插到原列表前面。其他顺序变化附完整 ID 列表 `order`。包含重复 ID 的旧列表直接整体替换。客户端只有持有同一流的 `base` 才应用补丁，否则重连取完整快照。`server_time` 和本连接的 `playback_entry` 随每帧发送，不放进共享缓存。慢连接只保留一次更新通知，不累积补丁队列。每份共享快照的待唱列表和曲库复用同一批任务记录，目录信息只读取一次。
 
 曲库按索引读取排队／运行任务、已完成／可恢复媒体及所有待唱项，并补齐这些来源的最新记录；任务总数超过 1,000 条也保留旧成品。没有成品媒体且已移出待唱的历史失败不参与快照，任务记录和检查点仍保留，供查询及再次点歌时复用。
 
@@ -41,8 +41,13 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 | `GET /v1/library` | 按来源列出当前任务及已准备／待恢复歌曲，实际文件完整时才标记为已准备 |
 | `GET /v1/room` | 待唱 `entries`、倒序演唱记录 `history`、准备状态和兼容旧客户端的播放字段 |
 | `POST /v1/room/entries` | 传入 `{ "url": "..." }` 点新歌，或 `{ "job_id": "..." }` 复用已准备歌曲 |
-| `POST /v1/room/commands` | 网页共享操作：`finish`、`remove`、`reorder`、`retry`、`reprepare`；另保留旧客户端播放命令 |
-| `GET /v1/room/events` | 推送 `room` 完整快照、`room_patch` 增量更新；空闲时发送 `ping` |
+| `POST /v1/room/commands` | 支持 `finish`、`remove`、`record_played`、`reorder`、`retry`、`reprepare` 和旧客户端播放命令 |
+| `GET /v1/room/events` | 推送 `room` 完整快照、`room_patch` 增量更新；空闲时发送 `ping`；遥控事件见下文 |
+| `POST /v1/remote/display/register` | 播放屏注册当前会话，取得或复用浏览器的 Cookie |
+| `POST /v1/remote/display/claim` | 播放屏批量领取当前会话内尚未确认且仍有效的指令 |
+| `POST /v1/remote/display/state` | 播放屏上报自己的播放状态与指令结果 |
+| `POST /v1/remote/display/leave` | 播放屏关闭遥控，立即下线 |
+| `POST /v1/remote/displays/{id}/commands` | 向一台已允许遥控的播放屏发送一条指令，返回 202 |
 | `GET /v1/storage` | 缓存使用量、上限、受保护与可回收容量、准备空间是否足够 |
 | `POST /v1/storage` | `{ "limit_gib": 10 }` 修改并持久化上限；`null` 取消应用配额，仍保护实际磁盘余量，返回新的房间快照 |
 
@@ -50,7 +55,13 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 服务端的 `current_id`、`playing`、`position`、`started_at`、`mix`、`levels`、`pitch_semitones` 供旧客户端使用。网页在本机处理播放、媒体就绪与缓冲。同一浏览器通过 `localStorage` 共享播放状态，演唱与试听由持有发声权的标签页播放。各标签页的搜索和导航保存在 `history.state`。刷新后可能需要重新启用声音。
 
-跳过仍在准备的歌只改变本机选曲，原条目留在待唱。已准备的歌切到下一首或唱完时发送 `finish`；明确点击「移除」发送 `remove`。两种命令都绑定 `entry_id`。浏览器保存本机选曲的结束命令直到收到确认。音频输出开始后发送起播时间 `playback_started_at`（Unix 秒），此前切歌传 `null`。可唱条目先被移除时，服务端保存原条目与任务 ID，收到迟到的起播记录后补记已唱。重复确认只记一次，同一任务的新待唱项有独立的 ID。
+跳过仍在准备的歌只改变本机选曲。已就绪的歌唱完或切到下一首时发送 `finish`，点「移除」发送 `remove`。两者都带原 `entry_id` 和音频实际开始输出的 `playback_started_at`（Unix 秒）。未开唱时传 `null`。
+
+房间快照的 `playback_protocol: 1` 表示支持补记已唱和下文的遥控协议。已开唱的原项被另一台设备移除后，播放屏可用 `record_played` 补记，须带原 `entry_id` 和大于零的 `playback_started_at`。服务端在同一事务内核对移除记录和已唱历史。仍在待唱、查不到原项或已记过的请求均不改动歌单。相同歌曲再次点播有新的条目 ID。
+
+快照的 `room_id` 标识歌单库，服务重启后不变。网页提交 `/v1/room/entries` 和 `/v1/room/commands` 时带上这个值。与当前库不符返回 409，旧客户端可以省略。
+
+浏览器按歌单库保存待同步操作。服务端已确认而本机保存失败时，只重试本机写入。服务端尚未支持补记时，浏览器保留记录，停用遥控，照常处理明确的切歌和移除。
 
 `GET /v1/room/events?job_id=…` 在 SSE 存续期间保护本机当前歌曲的缓存，并在快照的 `playback_entry` 中推送该任务的最新元数据；即使该歌曲不再位于共享待唱列表，也保持可播放。关闭连接释放保护，连接和状态推送不刷新 LRU 访问时间。
 
@@ -72,7 +83,32 @@ API 的依赖文件只安装服务依赖。新检出请按[安装说明](../SETU
 
 取消后的已完成阶段检查点、来源文件和诊断仍保留在原缓存预算内，未完成阶段的临时文件清理。再次点歌会复用同一任务，逐阶段验证输入、模型、代码和产物哈希后继续；取消过程中重新点歌，先等待旧进程退出，随后只启动一次恢复任务。其他待唱条目仍引用同一任务时不取消，独立 probe 的生命周期仍由其控制器管理。
 
-浏览器用同一个 Web Audio 时钟播放按需分段的 FLAC 音轨，MV 静音跟随。每个设备独立负责自己的声音与画面，旧的 `/?remote=1` 也正常播放。完整说明见 [APP.md](APP.md)。
+浏览器用同一个 Web Audio 时钟播放按需分段的 FLAC 音轨，MV 静音跟随。遥控页 `/?remote=1` 不加载演唱音轨或 MV。用户主动试听时，声音留在本机。使用方法见 [APP.md](APP.md)。
+
+### 遥控
+
+播放屏向 `POST /v1/remote/display/register` 提交 `{key, name, session, generation, instance}`。随机密钥 `key` 只在注册请求体中发送。公开编号 `id` 为其 SHA-256 的前 32 位十六进制，界面显示末四位。服务端返回 `{id}`，同一浏览器复用 HttpOnly、`SameSite=Strict`、路径 `/v1/` 的 `karaoke_display` Cookie。
+
+`instance` 取自 SSE 房间快照的 `stream`。每次重新开启、接管或服务重启时使用新会话和递增的 `generation`。同一编号只能重试同一次有效注册。播放屏连接房间 SSE 时带 `display_session` 和 Cookie。服务端发送 `remote_ready {id}` 或要求重新注册的 `remote_register`。关闭遥控时向 `display/leave` 提交 `{session}`，旧指令随会话作废。普通断线保留 3 秒重连时间。
+
+播放屏通过 `display/state` 上报 `session`、递增的 `seq`、选曲编号 `selection`、本机各组操作的 `revisions`、播放状态和 `results`。首次上报成功后才上线。`entry_status` 是播放屏看到的当前条目准备状态。手机据此显示控件，区分跳过准备中的歌和结束一首可唱的歌。`playing` 表示播放意图。只有音频输出越过本次起播位置后，`phase` 才是 `playing`，手机按 `position` 和服务端时间 `started_at` 推算进度。`all_skipped` 表示所有待唱项已被本机跳过，`queue_pending` 表示歌单写入尚待确认。
+
+手机连接同一 SSE 接口，带 `watch=1`，订阅 `remote` 事件，内容是各屏公开编号、名称、会话、状态和最近 16 个结果。两种角色互斥。普通浏览者不会收到遥控状态或指令。
+
+手机向 `POST /v1/remote/displays/{id}/commands` 提交 `{command_id, session, selection, entry_id, revision, action}`。`command_id` 格式为 `发送页标识:递增正整数`。同一会话内该页更旧或重复的编号不再入队。`selection`、`entry_id` 和本组的 `revision` 取自手势开始时的播放屏状态。
+
+| 操作组 | action | 附加字段 |
+| --- | --- | --- |
+| `transport` | `play`、`pause`、`restart`、`skip_intro` | 跳前奏由播放屏按当前进度判断 |
+| `transport` | `seek`、`next`、`remove` | 分别带 `position`（秒）、`waiting`（按下时仍在准备）、`remove_id`（要移除的条目） |
+| `lead` | `lead` | `level`，0 到 1 |
+| `pitch` | `pitch` | `pitch_semitones`，−6 到 +6 的整数 |
+
+没有当前歌曲时，`play`、`pause`、`lead` 和 `remove` 可以省略 `entry_id`。移除仍须指定 `remove_id`。选曲变化或大屏在该组有更新的本机操作时，旧指令返回 `stale`。
+
+成功入队或重复提交返回 202。未注册或已离线返回 404，会话不符返回 409，已有 16 条未确认指令时返回 429。SSE 的 `remote_command {session, through}` 只通知最新序号。播放屏带 Cookie 向 `display/claim` 提交 `{session}`，按顺序取得各指令的 `order` 和 `remaining_ms`。指令自入队起 5 秒到期，重复领取不续期。播放屏在接受操作前扣除领取请求耗时。
+
+回执格式为 `{command_id, status}`。结果有 `applied`、`stale`、`expired`、`locked`、`unavailable`、`passed`、`failed` 和 `timeout`。`applied` 表示播放屏已接受操作。手机从点击起等 3 秒，未确认就撤去预览，不自动重发。已发送的指令仍可能在有效期内生效。详见[遥控设计](docs/design/remote-control.md)。
 
 ### 分段播放
 

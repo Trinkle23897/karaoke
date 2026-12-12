@@ -1,7 +1,9 @@
 import test, {beforeEach} from 'node:test';
 import assert from 'node:assert/strict';
-import {Player, bindSeek, bindSongButton} from './web/player.js';
-import {isStaleRoomSnapshot, applyRoomPatch, LocalPlayback, PlaybackTabs, RoomEvents, queueToTop, queueTopCandidates, preparationRetry} from './web/room-state.js';
+import {Player, bindAimedButton, bindSeek, bindSongButton, stepPitch, leadLevel} from './web/player.js';
+import {bindPreviewButton} from './web/preview.js';
+import {RemoteControl, RemoteDisplay} from './web/remote.js';
+import {isStaleRoomSnapshot, applyRoomPatch, LocalPlayback, PlaybackTabs, playbackTarget, RoomEvents, queueToTop, queueTopCandidates, preparationRetry, request} from './web/room-state.js';
 
 test('room subscriptions recover closed and silent connections without polling or accepting old events', t => {
   t.mock.timers.enable({apis:['setTimeout']});
@@ -104,43 +106,319 @@ test('queue move availability preserves singing pins without constructing an ord
   assert.deepEqual([...queueTopCandidates([],['missing'])],[]);
 });
 
-test('a restored page resumes its released session without undoing pause or taking audio from another tab', () => {
-  const values=new Map(), storage={getItem:key=>values.get(key),setItem:(key,value)=>values.set(key,value)};
+const tabStorage = () => {
+  const data = new Map();
+  return {getItem:key=>data.get(key), setItem:(key, value)=>data.set(key, value), removeItem:key=>data.delete(key)};
+};
+
+function browserTabs() {
+  const storage = tabStorage(), grants = new Map();
+  const grant = (claim, key) => {
+    const session = claim(grants.get(key));
+    if (session != null) grants.set(key, session);
+    return session != null;
+  };
+  return (id, tab, key) => new PlaybackTabs(storage,id,tab,{grant,key});
+}
+
+test('a restored page resumes its released session without undoing pause or taking audio from another tab', async () => {
   for (const playing of [true,false]) {
-    values.clear();
-    const first=new PlaybackTabs(storage,'first'), other=new PlaybackTabs(storage,'other');
+    const tab=browserTabs(), first=tab('first'), other=tab('other');
     const waiting={entry:null,playing,position:0};
-    first.write(waiting,{claim:true});
+    await first.acquire();
     assert.equal(first.suspend(waiting),true);
     assert.equal(first.owns(),false);
-    assert.equal(first.resume(),true);
+    assert.equal(await first.acquire({restore:true}),true);
     assert.equal(first.owns(),true);
     assert.equal(first.record.playback.playing,playing);
-    assert.equal(first.resume(),false);
+    assert.equal(await first.acquire({restore:true}),false);
     first.suspend(waiting);
-    other.write({playing:true,position:5},{claim:true});
-    assert.equal(first.resume(),false); assert.equal(other.owns(),true);
-    // Even a now-closed replacement session must not revive the old one.
-    first.write(waiting,{claim:true}); first.suspend(waiting);
-    other.write({playing:false,position:10},{claim:true}); other.suspend(other.record.playback);
-    assert.equal(first.resume(),false);
-    assert.equal(first.read().playback.position,10);
+    await other.acquire(); other.write({playing:true,position:5});
+    assert.equal(await first.acquire({restore:true}),false);
+    assert.equal(other.owns(),true);
+    assert.equal(first.write(waiting),false);
   }
 });
 
-test('automatic resume rechecks ownership when another tab claims between storage reads', () => {
-  const values=new Map();
-  let interleave;
-  const storage={getItem(key) {
-    const value=values.get(key), action=interleave;
-    interleave=null; action?.(); return value;
-  },setItem:(key,value)=>values.set(key,value)};
-  const first=new PlaybackTabs(storage,'first'), other=new PlaybackTabs(storage,'other');
-  first.write({playing:true},{claim:true}); first.suspend(first.record.playback);
-  interleave=()=>other.write({playing:true,position:10},{claim:true});
-  assert.equal(first.resume(),false);
-  assert.equal(other.owns(),true);
-  assert.equal(first.read().playback.position,10);
+test('simultaneous handoff waits for the final position and gives only one tab the grant', async () => {
+  const tab=browserTabs(), first=tab('first'), a=tab('a'), b=tab('b');
+  await first.acquire(); first.write({playing:true,position:10});
+  const original=first.record.session;
+  let release;
+  const ready=new Promise(resolve=>release=resolve);
+  a.waitForRelease=b.waitForRelease=()=>ready;
+  const waiting=[a.acquire(), b.acquire()];
+  await Promise.resolve();
+  assert.equal(first.owns(original),true);
+  assert.equal(a.owns() || b.owns(),false);
+  const final={playing:true,position:12,pending_finishes:[{entry_id:'old',action:'remove'}]};
+  first.suspend(final); release(true);
+  assert.equal((await Promise.all(waiting)).filter(Boolean).length,1);
+  assert.notEqual(a.owns(),b.owns());
+  assert.deepEqual(a.read().playback,final);
+  assert.equal(first.write({position:80}),false);
+  assert.equal(first.owns(original),false);
+});
+
+test('denied storage leaves no shared grant and the isolated page starts silently', async () => {
+  const tab=browserTabs(), first=tab('first'), second=tab('second');
+  first.storage={getItem:()=>null,setItem(){throw new Error('disabled');}};
+  assert.equal(await first.acquire({restore:true}),true);
+  assert.equal(first.storage,null);
+  assert.equal(first.record.playback.playing,false);
+  assert.equal(await second.acquire({restore:true}),true);
+  const saved=second.record;
+  second.storage.setItem=()=>{throw new Error('full');};
+  assert.equal(second.write({playing:true}),false);
+  assert.deepEqual(second.read(),saved);
+});
+
+test('a failed handoff publishes no grant and can be retried without losing a pending removal', async () => {
+  const tab=browserTabs(), owner=tab('owner'), peer=tab('peer');
+  await owner.acquire();
+  const saved={position:8,pending_finishes:[{entry_id:'old',action:'remove'}]};
+  owner.suspend(saved);
+  const previous=owner.record.session, grant=peer.grant;
+  peer.grant=claim=>{
+    assert.ok(claim(previous));
+    throw new Error('transaction aborted');
+  };
+  await assert.rejects(peer.acquire(),/aborted/);
+  assert.equal(peer.owns(),false);
+  assert.equal(peer.read().session,previous);
+  peer.grant=grant;
+  const write=peer.storage.setItem;
+  peer.storage.setItem=()=>{throw new Error('full');};
+  await assert.rejects(peer.acquire());
+  assert.equal(peer.owns(),false);
+  peer.storage.setItem=write;
+  assert.equal(await peer.acquire(),true);
+  assert.deepEqual(peer.read().playback,saved);
+  peer.suspend(saved);
+  assert.equal(await owner.acquire(),true);
+});
+
+test('losing only the shared playback record requires explicit recovery and stops the old owner', async t => {
+  const tab=browserTabs(), first=tab('first'), next=tab('next');
+  await first.acquire();
+  first.write({playing:true,position:8});
+  first.storage.removeItem(first.key);
+  assert.equal(first.owns(),false);
+  assert.equal(await next.acquire({restore:true}),false);
+  const original=globalThis.window;
+  globalThis.window={confirm:()=>false};
+  t.after(()=>{globalThis.window=original;});
+  assert.equal(await next.acquire(),false);
+  assert.equal(next.owns(),false);
+  globalThis.window.confirm=()=>true;
+  assert.equal(await next.acquire(),true);
+  assert.equal(first.write({playing:true}),false);
+});
+
+test('a grant still being committed cannot play or overwrite the final position on pagehide', async () => {
+  const tab=browserTabs(), first=tab('first'), second=tab('second');
+  await first.acquire(); first.suspend({position:52});
+  const grant=second.grant;
+  let commit;
+  second.grant=claim => {
+    second.grant=grant;
+    const granted=grant(claim);
+    return new Promise(resolve=>{ commit=()=>resolve(granted); });
+  };
+  const waiting=second.acquire();
+  await settled();
+  assert.equal(second.owns(),false);
+  second.suspend({position:18});
+  commit();
+  assert.equal(await waiting,false);
+  assert.equal(first.read().owner,null);
+  assert.equal(first.read().playback.position,52);
+  assert.equal(await first.acquire({restore:true}),true);
+});
+
+test('an audition cannot keep a reservation if the screen resumes before it commits', async () => {
+  const tab=browserTabs(), screen=tab('screen'), preview=tab('preview',null,'karaokeAudition');
+  await screen.acquire();
+  const grant=preview.grant;
+  preview.grant=async claim => {
+    preview.grant=grant;
+    const reserved=grant(claim);
+    screen.write({playing:true});
+    return reserved;
+  };
+  const listen=()=>preview.acquire({prompt:false, allowed:()=>!screen.read().playback.playing});
+  assert.equal(await listen(),false);
+  assert.equal(preview.read().owner,null);
+  assert.equal(screen.owns(),true);
+  screen.write({playing:false});
+  assert.equal(await listen(),true);
+});
+
+test('leaving while a claim is waiting cancels it, and an unanswered request cannot claim by timeout alone', async t => {
+  const tab=browserTabs(), first=tab('first'), next=tab('next');
+  await first.acquire(); first.write({playing:true,position:8});
+  const savedWindow=globalThis.window;
+  globalThis.window={confirm:()=>false};
+  t.after(()=>{globalThis.window=savedWindow;});
+  next.waitForRelease=()=>Promise.resolve(true);
+  assert.equal(await next.acquire(),false);
+  assert.equal(first.owns(),true);
+  globalThis.window.confirm=()=>true;
+  assert.equal(await next.acquire({prompt:false}),false);
+  assert.equal(await next.acquire({preselection:()=>next.read().playback}),false);
+  assert.equal(first.owns(),true);
+  const claim=next.acquire();
+  next.suspend({});
+  assert.equal(await claim,false);
+  assert.equal(await next.acquire(),true);
+  assert.equal(next.record.playback.position,8);
+  assert.equal(first.owns(),false);
+});
+
+test('a delayed handoff cannot stop a reselected or newly removed song', async t => {
+  const tab=browserTabs(), owner=tab('screen'), peer=tab('peer');
+  const original=globalThis.window;
+  globalThis.window=new EventTarget();
+  t.after(()=>{ owner.suspend({}); globalThis.window=original; });
+  let stops=0;
+  await owner.acquire();
+  owner.write({playing:true, selection:1, entry:song});
+  owner.listen(()=>{ stops++; });
+  const target=playbackTarget(owner.record);
+  for (const change of ['removed','restarted','reselected']) {
+    let removed=false;
+    const request=peer.acquire({target:playbackTarget(owner.record),isRetired:()=>removed});
+    await settled();
+    const value=owner.storage.getItem(owner.requestKey);
+    if (change==='removed') {
+      removed=true; // Only the requesting page has received the new playlist.
+      peer.checkRelease();
+    } else if (change==='restarted') {
+      owner.write({...owner.record.playback,room_stream:'new'});
+    } else {
+      owner.write({playing:true, selection:2, entry:{...song,id:'other'}});
+      owner.write({playing:true, selection:3, entry:song});
+    }
+    globalThis.window.dispatchEvent(Object.assign(new Event('storage'),{key:owner.requestKey,newValue:value}));
+    peer.checkRelease?.();
+    assert.equal(await request,false);
+  }
+  assert.equal(await peer.acquire({target}),false);
+  assert.equal(stops,0);
+  assert.equal(owner.owns(),true);
+});
+
+test('canceling a preview on either side of the pause keeps the original screen and its position', async t => {
+  const tab=browserTabs(), owner=tab('screen'), peer=tab('peer');
+  const original=globalThis.window;
+  globalThis.window=new EventTarget();
+  t.after(()=>{ owner.suspend({}); globalThis.window=original; });
+  await owner.acquire();
+  owner.write({entry:song, position:9, playing:true});
+  const {session}=owner.record;
+  owner.listen(({pause,id})=>pause && owner.write({...owner.record.playback, playing:false, audition_pause:id}));
+  for (const before of [true,false]) {
+    const preview=new AbortController();
+    const paused=peer.pauseOwner(playbackTarget(owner.record),preview.signal);
+    const value=owner.storage.getItem(owner.requestKey);
+    if (before) preview.abort();
+    globalThis.window.dispatchEvent(Object.assign(new Event('storage'),{key:owner.requestKey,newValue:value}));
+    if (!before) preview.abort();
+    assert.equal(await paused,false);
+    assert.equal(owner.owns(session),true);
+    assert.equal(owner.record.playback.playing,before);
+    assert.equal(owner.record.playback.position,9);
+  }
+  owner.suspend({...owner.record.playback, playing:true});
+  assert.equal(await peer.acquire({preselection:()=>peer.read().playback}),true);
+  assert.equal(peer.record.playback.playing,false);
+  assert.equal(peer.record.playback.position,9);
+});
+
+test('a held preview control cannot turn on sound or pause a new performance', () => {
+  const button={}, actions=[];
+  let selection='first:A', action='silent';
+  bindPreviewButton(button,()=>selection,()=>action,(intent,at)=>actions.push([intent,at]));
+  button.onpointerdown(); action='listen'; button.onclick({detail:1});
+  action='pause-and-listen';
+  button.onpointerdown(); selection='first:B'; button.onclick({detail:1});
+  button.onpointerdown(); selection='second:B'; button.onclick({detail:1});
+  button.onkeydown({code:'Space'}); selection='second:C';
+  button.onkeydown({code:'Space',repeat:true});
+  button.onkeyup({code:'Space'});
+  button.onclick({detail:0,isTrusted:true});
+  assert.deepEqual(actions,[]);
+  button.onclick({detail:0});
+  assert.deepEqual(actions,[['pause-and-listen','second:C']]);
+});
+
+test('closing a preview withdraws its notice without silencing the owner or canceling a later request', async t => {
+  t.mock.timers.enable({apis:['Date']}); // Two gestures can share a timestamp.
+  const tab=browserTabs(), owner=tab('owner'), peer=tab('peer');
+  const original=globalThis.window;
+  globalThis.window=new EventTarget();
+  t.after(()=>{owner.suspend({}); peer.suspend({}); globalThis.window=original;});
+  await owner.acquire();
+  owner.listen(()=>owner.write({position:37},{release:true}));
+  peer.listen(()=>assert.fail('peer cannot release the original tab'));
+  const request=async signal=>{
+    const pending=peer.acquire({signal});
+    await settled();
+    const value=owner.storage.getItem(owner.requestKey);
+    return {pending, deliver:()=>owner.onStorage({key:owner.requestKey,newValue:value})};
+  };
+  const preview=new AbortController();
+  const canceled=await request(preview.signal);
+  preview.abort();
+  assert.equal(await canceled.pending,false);
+  const live=await request();
+  canceled.deliver();
+  assert.equal(owner.owns(),true);
+  live.deliver();
+  peer.checkRelease();
+  assert.equal(await live.pending,true);
+  assert.equal(peer.record.playback.position,37);
+});
+
+test('two tabs can hand off an audition without changing the paused performance', async () => {
+  const tab=browserTabs(), screen=tab('screen'), left=tab('screen',null,'preview'), right=tab('remote',null,'preview');
+  await screen.acquire(); screen.write({playing:false,position:24});
+  const session=screen.record.session;
+  assert.equal(await left.acquire(),true);
+  right.waitForRelease=()=>left.suspend({});
+  assert.equal(await right.acquire(),true);
+  assert.equal(left.owns(),false);
+  assert.equal(screen.owns(session),true);
+  assert.equal(screen.record.playback.position,24);
+  assert.equal(screen.suspend(screen.record.playback),true);
+  assert.equal(await screen.acquire({restore:true}),true);
+  assert.equal(right.owns(),true);
+});
+
+test('a restored page waits for the new queue even if an old request or stream completes first', async () => {
+  const tabs=new PlaybackTabs(null,'screen');
+  const entry={id:'a',job_id:'ja',status:'completed'};
+  const old={entries:[entry],revision:1}, next={entries:[{id:'b',job_id:'jb',status:'completed'}],revision:2};
+  await tabs.acquire(); tabs.write({entry,playing:true,position:9});
+  const selections=[];
+  const events=new RoomEvents(async (room,first) => {
+    if (first && await tabs.acquire({restore:true})) selections.push(new LocalPlayback(tabs.read().playback).reconcile(room));
+  },()=>{},()=>Object.assign(new EventTarget(),{close(){}}));
+  const snapshot=(source,room)=>source.dispatchEvent(new MessageEvent('room',{data:JSON.stringify(room)}));
+  try {
+    events.connect(); const previous=events.source; snapshot(previous,old);
+    events.suspend(); tabs.suspend(tabs.record.playback);
+    events.connect(); events.source.onopen();
+    events.accept(old); snapshot(previous,old);
+    events.source.dispatchEvent(new Event('ping'));
+    assert.equal(tabs.owns(),false);
+    snapshot(events.source,next);
+    await tabs.claiming;
+    assert.equal(tabs.owns(),true);
+    assert.deepEqual(selections.map(s=>[s.current_id,s.playing,s.position]),[['b',true,0]]);
+    events.accept(old);
+    assert.deepEqual(events.room,next);
+  } finally { events.close(); }
 });
 
 test('late HTTP replies cannot undo a newer room command or same-revision progress update', () => {
@@ -151,67 +429,108 @@ test('late HTTP replies cannot undo a newer room command or same-revision progre
   assert.equal(isStaleRoomSnapshot(current,current),false);
   assert.equal(isStaleRoomSnapshot({revision:5,server_time:99},current),false);
   assert.equal(isStaleRoomSnapshot({revision:0,server_time:100},{revision:0}),false);
+  const events=new RoomEvents(()=>{});
+  events.accept({...current, stream:'one', sequence:8},true);
+  assert.equal(events.accept({...current, stream:'one', sequence:7, server_time:102}),false);
+  assert.equal(events.accept({...current, stream:'one', sequence:9, server_time:97}),true);
+  assert.equal(events.accept({...current, stream:'two', sequence:0, server_time:96},true),true);
+  assert.equal(events.accept({...current, stream:'one', sequence:10}),false);
 });
 
-test('browser tabs share a single audio owner and reject saves from the previous tab', () => {
-  const values = new Map(), storage = {getItem:key=>values.get(key), setItem:(key,value)=>values.set(key,value)};
-  const first = new PlaybackTabs(storage,'first'), second = new PlaybackTabs(storage,'second');
-  const before = {entry:{id:'old',job_id:'old'},position:12,playing:true};
-  assert.equal(first.write(before,{claim:true}),true);
-  assert.equal(first.owns(),true); assert.equal(second.owns(),false);
-  assert.deepEqual(second.read().playback,before);
-  const after = {entry:{id:'new',job_id:'new'},position:0,playing:true};
-  assert.equal(second.write(after,{claim:true}),true);
-  assert.equal(first.write({...before,position:99}),false);
-  assert.equal(first.owns(),false); assert.equal(second.owns(),true);
-  assert.deepEqual(first.read().playback,after);
-  const reopened = new PlaybackTabs(storage,'reopened',before);
-  assert.deepEqual(reopened.read().playback,after);
-  assert.equal(first.write(before,{release:true}),false);
-  assert.equal(second.write(after,{release:true}),true);
-  assert.equal(reopened.read().owner,null);
-  const phoneValues = new Map(), phoneStorage = {getItem:key=>phoneValues.get(key), setItem:(key,value)=>phoneValues.set(key,value)};
-  const anotherBrowser = new PlaybackTabs(phoneStorage,'phone',before);
-  assert.deepEqual(anotherBrowser.read().playback,before);
-  assert.equal(anotherBrowser.write(before,{claim:true}),true);
-  assert.equal(anotherBrowser.owns(),true);
-  assert.equal(anotherBrowser.write({...before,position:30,levels:{lead_vocals:0.5}}),true);
-  assert.deepEqual(reopened.read().playback,after);
-  reopened.write(after,{claim:true});
-  assert.equal(anotherBrowser.owns(),true);
-  assert.equal(anotherBrowser.read().playback.position,30);
+test('only the current stream can switch databases and pending finishes stay with their playlist', async () => {
+  const a={room_id:'first',revision:30,entries:[{...song,status:'completed'}]};
+  const b={...a,room_id:'second',revision:1};
+  let playback=new LocalPlayback({playing:true});
+  const events=new RoomEvents(room=>{
+    playback=playback.forRoom(room);
+    playback.reconcile(room);
+  });
+  events.accept(a,true);
+  playback.command('lead',{level:.6});
+  playback.command('next',{},a.entries);
+  const owner=playback;
+  let reply;
+  const flush=owner.flushFinishes(()=>new Promise(resolve=>reply=resolve),
+    ()=>assert.fail('previous database'),()=>playback===owner);
+  events.accept(b,true);
+  reply(a);
+  await flush;
+  events.accept(a); // A delayed HTTP response has the higher revision.
+  assert.equal(events.room,b);
+  assert.equal(playback.entry.id,song.id); // Same ID must not be filtered out.
+  assert.equal(playback.state.playing,false);
+  assert.equal(playback.state.levels.lead_vocals,.6);
+  assert.equal(playback.nextFinish,undefined);
+  playback=new LocalPlayback(playback.save());
+  events.accept(a,true);
+  assert.equal(playback.nextFinish.entry_id,song.id);
+  assert.equal(playback.entry,null);
 });
 
-test('interleaved tab claims and delayed writes cannot hide an ownership change behind a revision', () => {
-  const values = new Map();
-  let interleave;
-  const storage = {getItem(key) {
-    const value = values.get(key), action = interleave;
-    interleave = null; action?.();
-    return value;
-  }, setItem:(key,value)=>values.set(key,value)};
-  const first = new PlaybackTabs(storage,'first'), second = new PlaybackTabs(storage,'second');
-  first.write({position:5},{claim:true});
-  let firstSession, firstChange;
-  interleave = () => {
-    assert.equal(first.write({position:10},{claim:true}),true);
-    firstSession = first.record.session; firstChange = first.record.change;
-  };
-  assert.equal(second.write({position:20},{claim:true}),true);
-  assert.equal(first.record.revision,second.record.revision);
-  assert.notEqual(firstChange,second.record.change);
-  assert.equal(first.owns(firstSession),false);
-  assert.equal(first.write({position:99}),false);
-  assert.equal(first.read().playback.position,20);
-  const delayed = values.get(first.key);
-  first.write({position:25},{claim:true});
-  const latestSession = first.record.session;
-  values.set(first.key,delayed); // A previously-started lower-revision write lands last.
-  assert.equal(first.owns(latestSession),false);
-  assert.equal(first.read().owner,'second');
-  first.write({position:30},{claim:true});
-  assert.equal(first.owns(firstSession),false); // A callback from its old session is fenced too.
-  assert.equal(first.owns(),true);
+test('a revision reset on upgrade pauses an unidentified performance and keeps its writes for the original playlist', () => {
+  const entry={...song,status:'completed'};
+  const saved={entry,playing:true,position:8,room_revision:14,pending_finishes:[{action:'remove',entry_id:'previous'}]};
+  const old={room_id:'same',revision:15,entries:[entry,{...entry,id:'previous'}]};
+  const empty={room_id:'fresh',revision:0,entries:[]};
+  const resumed=new LocalPlayback(saved).forRoom(old);
+  assert.equal(resumed.reconcile(old).playing,true);
+  assert.equal(resumed.position(),8);
+  let switched=new LocalPlayback(saved).forRoom(empty);
+  assert.equal(switched.reconcile(empty).playing,false);
+  assert.equal(switched.entry,null);
+  assert.equal(switched.nextFinish,undefined);
+  switched=new LocalPlayback(switched.save()).forRoom(old);
+  switched.reconcile(old);
+  assert.equal(switched.nextFinish.entry_id,'previous');
+  assert.equal(switched.state.playing,false);
+});
+
+test('tab restoration follows the last grant even when a successor released it, and devices are independent', async () => {
+  const tab=browserTabs(), left=tabStorage(), right=tabStorage();
+  const a=tab('a',left), b=tab('b',right), other=browserTabs()('phone');
+  assert.equal(await a.acquire({restore:true}),true);
+  assert.equal(await b.acquire({restore:true}),false);
+  assert.equal(await other.acquire({restore:true}),true);
+  const performance={playing:true, position:9, levels:{lead_vocals:.5}};
+  a.suspend(performance);
+  assert.equal(await b.acquire(),true);
+  assert.equal(a.write(performance,{release:true}),false);
+  assert.deepEqual(b.read().playback,performance);
+  b.suspend({playing:true,position:15});
+  const restoredA=tab('back-a',left), restoredB=tab('back-b',right);
+  assert.equal(await restoredA.acquire({restore:true}),false);
+  assert.equal(restoredA.read().owner,null);
+  assert.equal(await restoredB.acquire({restore:true}),true);
+  assert.deepEqual(restoredB.read().playback,{playing:true,position:15});
+  assert.equal(other.owns(),true);
+  assert.equal(other.record.playback.playing,false);
+});
+
+test('a new tab holds playback nobody else does, without singing by itself', async () => {
+  const tab=browserTabs(), left=tabStorage();
+  const closed=tab('closed',left);
+  await closed.acquire({restore:true});
+  const other=tab('other');
+  assert.equal(await other.acquire({restore:true}),false);
+  closed.suspend({playing:true,position:9});
+  const opened=tab('opened');
+  assert.equal(await opened.acquire({restore:true}),true);
+  assert.deepEqual(opened.read().playback,{playing:false,position:9});
+  opened.suspend({playing:true,position:12});
+  assert.equal(await other.acquire({restore:true}),false);
+  const back=tab('back',left);
+  assert.equal(await back.acquire({restore:true}),false);
+  assert.equal(back.read().owner,null);
+});
+
+test('a pending grant cannot overwrite a newer session even if its browser has a stale storage view', async () => {
+  const tab=browserTabs(), first=tab('a'), other=tab('b');
+  await first.acquire(); first.suspend({position:10});
+  const old=first.storage.getItem(first.key);
+  await other.acquire(); other.suspend({position:20});
+  first.storage={getItem:()=>old, setItem:()=>assert.fail('stale grant')};
+  assert.equal(await first.acquire({restore:true}),false);
+  assert.equal(other.read().playback.position,20);
 });
 
 test('restored or paused deleted songs return to the queue head instead of the library copy', () => {
@@ -231,7 +550,8 @@ test('removing the current song preserves pause or continuous-play intent', () =
   const entries=[{id:'one',job_id:'one',status:'completed'},{id:'two',job_id:'two',status:'completed'}];
   for (const playing of [false,true]) {
     const local=new LocalPlayback(); local.select(entries[0],playing);
-    assert.equal(local.command('remove',{entry_id:'one'},entries).finished.entry_id,'one');
+    local.command('remove',{entry_id:'one'},entries);
+    assert.equal(local.pendingFinishes.at(-1).entry_id,'one');
     assert.equal(local.entry.id,'two'); assert.equal(local.state.playing,playing);
     local.command('remove',{entry_id:'two'},[entries[1]]);
     assert.equal(local.entry,null); assert.equal(local.state.playing,playing);
@@ -277,12 +597,13 @@ test('the last skipped song can be restored after it becomes ready, pause and re
 });
 
 test('a double tap or a held next button cannot skip a second song', () => {
-  const entries = ['a','b','c'].map(id => ({id,job_id:id,status:'completed'}));
+  const entries = ['a','b','c','d'].map(id => ({id,job_id:id,status:'completed'}));
   const local = new LocalPlayback();
   local.reconcile({entries});
-  const button = {disabled:false};
-  const advance = song => local.command('next',{entry_id:song.id},entries);
-  bindSongButton(button, () => local.entry, advance);
+  const button = {disabled:false}, aims=[];
+  let tab='first';
+  const advance = (song,aimed) => { aims.push(aimed); local.command('next',{entry_id:song.id},entries); };
+  bindSongButton(button, () => local.entry, advance, () => tab);
   for (const timeStamp of [100,250]) {
     button.onpointerdown();
     button.onclick({detail:1,timeStamp});
@@ -292,8 +613,45 @@ test('a double tap or a held next button cannot skip a second song', () => {
   advance(local.entry); // Natural end during the press.
   button.onclick({detail:1,timeStamp:3000});
   assert.equal(local.entry.id,'c');
-  button.onclick({detail:0}); // A fresh keyboard activation.
+  button.onpointerdown(); tab='second'; // Another tab took over during the press.
+  button.onclick({detail:1,timeStamp:6000});
+  assert.equal(local.entry.id,'d');
+  button.onclick({detail:0}); // A fresh keyboard activation aims where it is now.
   assert.equal(local.entry,null);
+  assert.deepEqual(aims,['first',undefined,'first','second']);
+});
+
+test('a remote step or level button keeps the target it was pressed on, and every tap counts', () => {
+  const button={}, aims=[];
+  let tab='first';
+  bindAimedButton(button, (event, aimed) => aims.push(aimed), () => tab);
+  button.onpointerdown(); tab='second'; // The display changed song during the press.
+  button.onclick({detail:1});
+  button.onpointerdown(); button.onclick({detail:2}); // A quick second tap still steps.
+  button.onpointerdown(); tab='third'; button.onpointercancel();
+  button.onclick({detail:0}); // A keyboard activation aims where it is now.
+  tab='fourth'; button.onclick({detail:1}); // A click with no press of its own.
+  assert.deepEqual(aims,['first','second','third','fourth']);
+});
+
+test('a shortcut or Enter during a held Next cannot retarget its release', () => {
+  for (const pointer of [true, false]) {
+    const entries = ['a','b','c'].map(id => ({id,job_id:id,status:'completed'}));
+    const local = new LocalPlayback(), next = {};
+    local.reconcile({entries});
+    bindSongButton(next, () => local.entry, song => local.command('next',{entry_id:song.id},entries));
+    if (pointer) next.onpointerdown({pointerId:1});
+    else next.onkeydown({code:'Space'});
+    next.onclick({detail:0, isTrusted:!pointer}); // N invokes click(); Enter clicks on keydown.
+    assert.equal(local.entry.id,'b');
+    if (pointer) next.onclick({detail:1, pointerId:1, timeStamp:1000});
+    else {
+      next.onkeyup({code:'Space'});
+      next.onclick({detail:0,isTrusted:true});
+    }
+    assert.equal(local.entry.id,'b');
+    assert.deepEqual(local.pendingFinishes.map(item=>item.entry_id),['a']);
+  }
 });
 
 test('releasing a progress drag after the song ends cannot seek the next entry for the same recording', () => {
@@ -301,20 +659,36 @@ test('releasing a progress drag after the song ends cannot seek the next entry f
   const local = new LocalPlayback();
   local.reconcile({entries});
   const slider = {value:'148'};
+  let tab='first'; const aims=[], target=()=>`${tab}:${local.selectionKey}`;
   const dragging = bindSeek(slider, () => local.entry.id,
     () => { if (!dragging()) slider.value = String(local.position()); },
-    (position,entry_id) => local.command('seek',{position,entry_id},entries));
+    (position,entry_id,aimed) => { aims.push(aimed); local.command('seek',{position,entry_id},entries); }, target);
+  slider.onpointerdown();
+  local.reconcile({entries:entries.toReversed()});
+  local.reconcile({entries}); // The row is the same again, but the gesture has expired.
+  slider.value='8'; slider.oninput(); slider.onpointerup(); slider.onchange();
+  assert.equal(local.position(),0);
   slider.onpointerdown();
   slider.value = '75'; slider.oninput();
   local.command('next',{entry_id:'one'},entries);
   assert.equal(local.reconcile({entries}).current_id,'two');
-  slider.oninput(); slider.onchange();
+  slider.onblur();
+  slider.value = '.1'; slider.oninput(); slider.onchange(); // Key while still dragging.
+  slider.value = '98'; slider.oninput(); slider.onpointerup();
+  // A range reset to its original value need not fire change on release.
   assert.equal(local.position(),0);
   assert.equal(slider.value,'0');
-  slider.value = '12'; slider.oninput(); slider.onchange(); // Keyboard seek on the new song.
+  const first=target();
+  slider.onkeydown?.({key:'ArrowRight'});
+  slider.value = '12'; slider.oninput(); slider.onchange();
   assert.equal(local.position(),12);
   slider.onpointerdown(); slider.value = '36'; slider.oninput(); slider.onpointercancel();
   assert.equal(slider.value,'12');
+  slider.onpointerdown(); tab='second'; slider.value = '20'; slider.oninput(); slider.onpointerup(); slider.onchange();
+  assert.deepEqual(aims,[first]); // Changing the target cancels the drag and its preview.
+  assert.equal(slider.value,'12');
+  slider.value = '20'; slider.oninput(); slider.onchange();
+  assert.deepEqual(aims,[first,target()]);
 });
 
 let frame;
@@ -336,7 +710,7 @@ const metadata = {sample_rate:48000, channels:2, frames:960000, chunk_frames:960
 const fetchAudio = async url => ({ok:true,json:async()=>metadata,arrayBuffer:async()=>url});
 globalThis.fetch = fetchAudio;
 const song = {id:'one',job_id:'one',duration:20,artifacts:{mv:'video.mp4',instrumental_preview:'instrumental',backing_vocals_preview:'backing',lead_vocals_preview:'lead'}};
-const state = {current_id:'one',position:3,started_at:100,playing:true,mix:'karaoke'};
+const state = {current_id:'one',position:3,started_at:100,playing:true,levels:{instrumental:1,backing_vocals:1,lead_vocals:0}};
 function setup(onEnd=()=>{}) {
   let position=0, since=10, p;
   const video = Object.assign(new EventTarget(), {readyState:4,load(){},removeAttribute(name){delete this[name];},
@@ -466,8 +840,8 @@ test('finishing on one device does not interrupt the other or resurrect a remove
   }
   now+=5;
   output(computer,5); output(phone,5);
-  const {finished}=phone.command('next',{entry_id:'one'},room.entries);
-  assert.deepEqual(finished,{action:'finish',entry_id:'one',playback_started_at:100});
+  phone.command('next',{entry_id:'one'},room.entries);
+  assert.deepEqual(phone.nextFinish,{action:'finish',entry_id:'one',playback_started_at:100});
   room.entries.shift();
   computer.reconcile(room); phone.reconcile(room);
   assert.equal(computer.entry.id,'one'); assert.equal(computer.position(),5);
@@ -502,9 +876,198 @@ test('a removed performance survives seek and buffering until it is paused or th
     assert.equal(tab.reconcile(room).current_id,head.id);
     tab.reconcile(room);
     assert.equal(tab.pendingFinishes.length,1);
+    assert.equal(tab.pendingFinishes[0].action,'record_played');
     assert.equal(tab.pendingFinishes[0].entry_id,original.id);
     assert.ok(tab.pendingFinishes[0].playback_started_at);
   }
+});
+
+test('an older queue and a follower cannot infer an end, even after taking over and adjusting lead', () => {
+  const a={...song, id:'a',status:'completed'}, b={...a,id:'b'};
+  const older={entries:[a],revision:6}, newer={entries:[b],revision:7};
+  const owner=new LocalPlayback({playing:true});
+  owner.reconcile(newer);
+  owner.command('ready',{},newer.entries); output(owner,1);
+  owner.command('pause',{},newer.entries);
+  for (const rooms of [[older,newer],[newer,older]]) {
+    const peer=new LocalPlayback(owner.save());
+    for (const room of rooms) peer.reconcile(room,0,false);
+    assert.equal(peer.entry.id,'b');
+    peer.command('lead',{level:leadLevel(peer.state)},older.entries);
+    peer.reconcile(older); peer.reconcile(newer);
+    assert.equal(peer.entry.id,'b');
+    assert.deepEqual(peer.pendingFinishes,[]);
+  }
+});
+
+test('readiness and selection may arrive in either order without moving the wrong song', () => {
+  const a={...song,status:'completed'}, b={...a,id:'second'};
+  const ready={room_id:'home', stream:'server', sequence:8, revision:4, entries:[a,b]};
+  const waiting={...ready, sequence:7, entries:[{...a,status:'running'},b]};
+  const owner=new LocalPlayback();
+  owner.reconcile(waiting);
+  const early=new LocalPlayback(owner.save());
+  early.reconcile(ready,0,false);
+  assert.equal(early.entry.status,'running'); // A room update alone cannot authorize a finish.
+  owner.reconcile(ready);
+  owner.command('play',{},ready.entries); owner.command('ready',{},ready.entries); output(owner,2);
+  for (const first of [waiting,ready]) {
+    const peer=new LocalPlayback(owner.save());
+    peer.reconcile(first,0,false);
+    assert.equal(peer.selectionKey,owner.selectionKey);
+    assert.equal(peer.entry.status,'completed');
+    peer.reconcile(first);
+    if (first===waiting) assert.equal(peer.command('next',{},first.entries),null);
+    peer.reconcile(ready);
+    peer.command('lead',{level:1});
+    assert.equal(peer.reconcile(ready).current_id,a.id);
+    assert.equal(peer.position(),2);
+    assert.deepEqual(peer.pendingFinishes,[]);
+    peer.command('next',{},ready.entries);
+    assert.equal(peer.nextFinish.entry_id,a.id);
+    assert.equal(peer.entry.id,b.id);
+  }
+  // A genuine later loss of media or a service restart must still be seen.
+  for (const stamp of [{sequence:9}, {stream:'new',sequence:0}]) {
+    const next=new LocalPlayback(owner.save());
+    assert.equal(next.reconcile({...waiting,...stamp}).current_id,b.id);
+    assert.deepEqual(next.pendingFinishes,[]);
+  }
+});
+
+test('a rejected command leaves output, mixer and queue evidence intact for a safe pause', () => {
+  const entry={...song,status:'completed'}, entries=[entry,{...entry,id:'second'}];
+  for (const action of ['next','remove','lead','pause']) {
+    const local=new LocalPlayback({playing:true});
+    local.reconcile({entries}); local.command('ready',{},entries); output(local,3);
+    const room={playback_protocol:1, entries:action==='pause' ? entries.slice(1) : entries};
+    assert.equal(local.applyCommand(action,{level:1},room,2,()=>false),null);
+    assert.equal(local.live,true);
+    assert.equal(local.entry.id,entry.id);
+    assert.equal(local.state.levels.lead_vocals,0);
+    assert.equal(local.position(),3);
+    assert.equal(local.nextFinish,undefined);
+    local.command('pause',{});
+    local.reconcile(room,2);
+    const restored=new LocalPlayback(local.save());
+    restored.reconcile(room,2);
+    assert.equal(restored.state.playing,false);
+    if (action==='pause') assert.deepEqual(restored.pendingFinishes,
+      [{action:'record_played',entry_id:entry.id,playback_started_at:99}]);
+    else {
+      assert.deepEqual(restored.pendingFinishes,[]);
+      assert.equal(restored.position(),3);
+    }
+  }
+});
+
+test('readiness, count-in and seeking to a nonzero position are not proof of live output', () => {
+  const a={...song,status:'completed'}, b={...a,id:'two'};
+  for (const position of [0,18]) {
+    const p=new LocalPlayback({playing:true});
+    p.reconcile({entries:[a,b]});
+    p.command('seek',{position},[a,b]); p.command('ready',{},[a,b]); output(p,position);
+    p.reconcile({entries:[b],playback_entry:a});
+    assert.equal(p.entry.id,'two');
+    assert.deepEqual(p.pendingFinishes,[]);
+  }
+});
+
+test('restoring an ambiguous old finish asks before deleting, and a missing row can only add history', async () => {
+  const entry = {...song,status:'completed'};
+  for (const queued of [true,false]) {
+    const saved = {pending_finishes:[{action:'finish',entry_id:entry.id,playback_started_at:123}]};
+    const local = new LocalPlayback(saved);
+    const sent = [], send = async body => { sent.push(body.action); };
+    await local.flushFinishes(send,()=>{});
+    assert.deepEqual(sent,[]);
+    local.confirmLegacy(queued ? [entry] : [], target=>{ assert.equal(target.id,entry.id); return false; });
+    local.reconcile({entries:queued ? [entry] : [], playback_protocol:1});
+    await local.flushFinishes(send,()=>{});
+    assert.deepEqual(sent,queued ? [] : ['record_played']);
+  }
+});
+
+test('a server without history-only writes gets no substitute finish or blocked removals', async () => {
+  const history={action:'record_played',entry_id:'sung',playback_started_at:123}, remove={action:'remove',entry_id:'other'};
+  const local=new LocalPlayback({pending_finishes:[history,remove]});
+  const sent=[], flush=()=>local.flushFinishes(async operation=>sent.push(operation),()=>{});
+  local.reconcile({entries:[]});
+  await flush();
+  assert.deepEqual(sent,[remove]);
+  assert.deepEqual(local.save().pending_finishes,[history]);
+  local.reconcile({entries:[],playback_protocol:1});
+  await flush();
+  assert.deepEqual(sent,[remove,history]);
+});
+
+test('a delayed manifest failure reaches the latest waiter and can be retried once', async t => {
+  const p = setup(), original = globalThis.fetch;
+  p.pitchFactory=async()=>({input:{},setPitch(){}});
+  let fail, hits = 0;
+  t.mock.method(globalThis, 'fetch', (...args) => {
+    if (String(args[0]).includes('/playback') && ++hits === 1)
+      return new Promise(resolve=>{fail=()=>resolve(new Response('',{status:404}));});
+    return original(...args);
+  });
+  try {
+    await p.unlock();
+    const loads = [p.load(song), p.load(song, 8)];
+    await settled();
+    fail();
+    assert.deepEqual((await Promise.allSettled(loads)).map(load=>load.status),['rejected','rejected']);
+    p.setLevels({lead_vocals:.5}); p.setPitch(1);
+    assert.equal(hits,1);
+    await p.load(song,8);
+    assert.ok(p.hasAudio(8));
+  } finally { p.clear(); }
+});
+
+test('seeking during initial buffering uses the new window without waiting for the old one', async t => {
+  const p = setup(), entry = {...song, duration:80};
+  let fail, first, manifests = 0;
+  t.mock.method(globalThis, 'fetch', streamingFetch((url, {signal}) => {
+    if (url.endsWith('/playback')) manifests++;
+    if (url.endsWith('/lead_vocals/0')) {
+      first = signal;
+      return new Promise(resolve => { fail = () => resolve(new Response('', {status:404})); });
+    }
+  }));
+  await p.unlock();
+  const opening = p.load(entry);
+  await settled();
+  const seek = p.load(entry, 60);
+  try {
+    await settled();
+    assert.equal(first.aborted, true);
+    await seek;
+    assert.equal(manifests, 1);
+    await p.apply({...state, position:60}, clockOffset());
+    const sources = [...p.sources];
+    assert.ok(sources.length && sources[0].buffer.tag.includes('/7?'));
+    fail();
+    await opening;
+    assert.ok(p.hasAudio(60) && sources.every(source => !source.stopped));
+    assert.equal(p.video.currentTime, 60);
+  } finally {
+    p.clear(); fail();
+    await Promise.allSettled([opening, seek]);
+  }
+});
+
+test('interrupting initial pitch setup preserves the sound gesture, without scheduling by itself', async () => {
+  const p = setup();
+  let resume;
+  p.pitchFactory=()=>new Promise(resolve=>{resume=()=>resolve({input:{},setPitch(){}});});
+  try {
+    const init=p.unlock();
+    await settled();
+    p.context.state='interrupted'; p.context.onstatechange();
+    resume(); await init;
+    assert.equal(p.unlocked,true);
+    p.context.state='running'; p.context.onstatechange();
+    assert.equal(p.sources.length,0);
+  } finally { p.dispose(); }
 });
 
 test('only output past the requested sample counts as singing or advances the saved position', async t => {
@@ -526,7 +1089,8 @@ test('only output past the requested sample counts as singing or advances the sa
       p.tick();
       assert.equal(local.save().position,5); assert.equal(local.save().played_at,null);
       if (entry.id === 'one') {
-        assert.equal(local.command('next',{},entries).finished.playback_started_at,null);
+        local.command('next',{},entries);
+        assert.equal(local.pendingFinishes.at(-1).playback_started_at,null);
       } else {
         now += 10;
         p.context.currentTime += .24 + .125;
@@ -677,6 +1241,66 @@ test('an in-flight finish transfers with the audio session; the old response can
   assert.deepEqual(sent,['one','two']); assert.equal(second.pendingFinishes.length,0);
 });
 
+test('a failed receipt write retries locally, including after another tab takes over', async () => {
+  const entries=['one','two'].map(id=>({...song,id,status:'completed'}));
+  let local=new LocalPlayback();
+  local.reconcile({entries});
+  local.command('next',{},entries);
+  local.command('remove',{},entries);
+  const sent=[], send=async item=>sent.push([item.action,item.entry_id]);
+  const first=local.flushFinishes(send,()=>{},()=>true,()=>false);
+  // A mixer change can commit before the response. Keep the receipt with
+  // the original operation so neither a retry nor a new tab resends it.
+  assert.ok(local.applyCommand('lead',{level:.8},{entries},0,()=>true));
+  await assert.rejects(first);
+  await assert.rejects(local.flushFinishes(send,()=>{},()=>true,()=>false));
+  assert.deepEqual(sent,[['finish','one']]);
+  local=new LocalPlayback(local.save());
+  await local.flushFinishes(send,()=>{});
+  assert.deepEqual(sent,[['finish','one'],['remove','two']]);
+  assert.deepEqual(local.pendingFinishes,[]);
+});
+
+test('a finish refused after loss of media leaves the row available even if the receipt arrives late', async () => {
+  const entries=[{...song,status:'completed'}], local=new LocalPlayback();
+  const events=new RoomEvents(room=>local.reconcile(room));
+  events.accept({entries,revision:1},true);
+  local.command('next',{},entries);
+  assert.equal(local.entry,null);
+  const reply={entries:[{...song,status:'failed'}],revision:1};
+  const latest={entries:[...reply.entries,{...song,id:'two'}],revision:2};
+  events.accept(latest,true);
+  assert.equal(local.entry.id,'two');
+  const accept=view=>{ if (!events.accept(view)) local.reconcile(events.room); };
+  await assert.rejects(local.flushFinishes(async()=>reply, accept, ()=>true, ()=>false), /未能保存/);
+  assert.equal(events.room,latest);
+  assert.equal(local.isFinished(song.id),false);
+  assert.equal(local.entry.status,'failed');
+  await local.flushFinishes(()=>assert.fail('already confirmed'),()=>{});
+  assert.equal(local.nextFinish,undefined);
+});
+
+test('resuming at the last sample allows one natural finish, and seeking alone never counts as singing', async () => {
+  const entry={...song,status:'completed'}, room={entries:[entry]};
+  const local=new LocalPlayback({entry,position:song.duration,positioned:true});
+  const p=setup(()=>local.command('next',{entry_id:song.id},room.entries));
+  p.onTick=position=>output(local,position);
+  try {
+    local.command('play',{},room.entries);
+    const {position}=local.reconcile(room);
+    await p.unlock(); await p.load(song,position);
+    local.command('ready',{},room.entries);
+    await p.apply(local.reconcile(room),0);
+    assert.ok(p.sources.every(s=>s.length>0));
+    assert.equal(local.playedAt,null);
+    assert.equal(local.nextFinish,undefined);
+    p.context.currentTime+=1; frame(); frame();
+    assert.equal(local.entry,null);
+    assert.equal(local.pendingFinishes.length,1);
+    assert.ok(local.nextFinish.playback_started_at>0);
+  } finally {p.dispose();}
+});
+
 test('manual preparation actions cover failures and backoff without interrupting an older performance', () => {
   assert.deepEqual(preparationRetry({status:'failed'}),{action:'retry',label:'重试'});
   assert.deepEqual(preparationRetry({status:'completed',video_refresh_error:{}}),{action:'retry',label:'重试更新'});
@@ -685,11 +1309,13 @@ test('manual preparation actions cover failures and backoff without interrupting
   const original={...song,status:'completed'}, local=new LocalPlayback();
   local.select(original,true);
   local.command('ready',{},[original]);
+  output(local, 1);
   const before=local.save();
   const replacement={...song,id:'new-entry',job_id:'new-job',status:'queued',artifacts:{}};
   local.reconcile({entries:[replacement],library:[original]});
   assert.deepEqual(local.save(),before);
-  assert.equal(local.command('next',{},[replacement]).finished.entry_id,original.id);
+  local.command('next',{},[replacement]);
+  assert.equal(local.pendingFinishes.at(-1).entry_id,original.id);
   assert.equal(local.entry.id,replacement.id);
 });
 
@@ -706,12 +1332,37 @@ test('a browser waiting to sing starts the first ready song without arming anoth
   assert.equal(local.entry.id,'ready'); assert.equal(local.state.playing,true);
   assert.equal(other.state.playing,false);
   assert.equal(other.entry.id,pending.id);
-  assert.equal(local.entry.id,'ready');
+  const unclaimed = LocalPlayback.fromTab({owner:null,playback:local.save()});
+  assert.equal(unclaimed.reconcile(room).current_id,'ready');
+  assert.equal(unclaimed.state.playing,false);
+  assert.equal(unclaimed.reconcile({entries:[pending]}).current_id,pending.id);
+  assert.equal(unclaimed.nextFinish,undefined);
   local.command('pause',{},room.entries);
   room.entries[0]={...pending,status:'completed'};
   local.reconcile(room);
   assert.equal(local.state.playing,false);
   assert.equal(local.entry.id,pending.id);
+});
+
+test('a failed start stays on the selected song for retry across a handoff', () => {
+  const room={entries:[{id:'preparing',status:'queued'},{...song,status:'completed'}]};
+  const local=new LocalPlayback({playing:true});
+  local.reconcile(room);
+  local.command('load_error',{entry_id:song.id,message:'音轨加载失败'},room.entries);
+  const peer=new LocalPlayback(local.save());
+  peer.command('pitch',{pitch_semitones:1},room.entries);
+  const view=peer.reconcile(room);
+  assert.equal(view.current_id,song.id);
+  assert.equal(view.playing,false);
+  assert.equal(view.load_error,'音轨加载失败');
+  local.command('next',{entry_id:song.id},room.entries);
+  assert.equal(local.entry.id,'preparing');
+  assert.equal(local.state.playing,false);
+  assert.equal(local.nextFinish.playback_started_at,null);
+  peer.command('play',{},room.entries);
+  assert.equal(peer.state.load_error,'');
+  assert.equal(peer.reconcile(room).current_id,song.id);
+  assert.equal(peer.state.pitch_semitones,1);
 });
 
 test('browser refresh restores only its own playback intent, with no clock before audio is ready', t => {
@@ -728,7 +1379,8 @@ test('browser refresh restores only its own playback intent, with no clock befor
   assert.equal(restored.entry.id,'two'); assert.equal(restored.position(),7);
   assert.deepEqual(restored.state.levels,{instrumental:1,backing_vocals:1,lead_vocals:1}); assert.equal(restored.state.pitch_semitones,2);
   assert.equal(restored.state.playing,true); assert.equal(restored.state.started_at,null);
-  assert.equal(restored.command('next',{entry_id:'two'},room.entries).finished.playback_started_at,100);
+  restored.command('next',{entry_id:'two'},room.entries);
+  assert.equal(restored.pendingFinishes.at(-1).playback_started_at,100);
   const other=new LocalPlayback(); other.reconcile(room);
   assert.equal(other.entry.id,'one'); assert.equal(other.position(),0); assert.equal(other.state.levels.lead_vocals,0);
   computer.command('pause',{},room.entries);
@@ -803,14 +1455,14 @@ for (const playing of [false,true]) {
       await p.apply(local.reconcile({entries}),0);
       for (const muted of [false,true]) {
         local.command('seek',{position:8},entries);
-        if (muted) local.command('toggle_lead',{},entries);
+        if (muted) local.command('lead',{level:leadLevel(local.state)},entries);
         local.command('restart',{entry_id:entries[0].id},entries);
         await p.apply(local.reconcile({entries}),0);
         assert.equal(local.state.position,0); assert.equal(local.state.started_at,null);
         assert.equal(local.state.playing,playing); assert.equal(p.anchor,null);
         assert.equal(local.state.pitch_semitones,3); assert.equal(p.pitch,3);
         assert.deepEqual(p.gains.map(g=>g.gain.value),[1,1,muted ? 0 : .35]);
-        assert.equal(local.leadRestore,.35);
+        assert.equal(local.state.lead_restore,.35);
         await p.load(local.entry,0);
         if (playing) local.command('ready',{},entries);
         await p.apply(local.reconcile({entries}),0);
@@ -820,7 +1472,7 @@ for (const playing of [false,true]) {
         restored.reconcile({entries});
         assert.equal(restored.state.pitch_semitones,3);
         assert.equal(restored.state.levels.lead_vocals,muted ? 0 : .35);
-        assert.equal(restored.leadRestore,.35);
+        assert.equal(restored.state.lead_restore,.35);
       }
     } finally {p.dispose();}
   });
@@ -846,24 +1498,24 @@ test('lead percentage preserves the mix and playback through adjustment, refresh
     local.command('lead',{level},entries);
     assert.equal(local.state.levels.lead_vocals,expected);
   }
-  local.command('toggle_lead',{},entries); await p.apply(local.reconcile({entries}),0);
+  local.command('lead',{level:leadLevel(local.state)},entries); await p.apply(local.reconcile({entries}),0);
   assert.equal(local.state.levels.lead_vocals,0);
   assert.deepEqual(p.gains.map(g=>g.gain.value),[1,1,0]);
   assert.deepEqual(p.sources,sources); // Muting never reloads or restarts the song.
   const restored=new LocalPlayback(JSON.parse(JSON.stringify(local.save())));
-  restored.command('toggle_lead',{},entries);
+  restored.command('lead',{level:leadLevel(restored.state)},entries);
   assert.equal(restored.state.levels.lead_vocals,.35);
   assert.equal(local.state.levels.lead_vocals,0);
   local.command('next',{entry_id:'one'},[...entries,{...song,id:'two',status:'completed'}]);
-  local.command('toggle_lead',{},entries);
+  local.command('lead',{level:leadLevel(local.state)},entries);
   assert.equal(local.state.levels.lead_vocals,.35); // Song changes retain the restore level.
   local.command('lead',{level:0},entries); local.command('lead',{level:.05},entries);
-  local.command('toggle_lead',{},entries); local.command('toggle_lead',{},entries);
+  local.command('lead',{level:leadLevel(local.state)},entries); local.command('lead',{level:leadLevel(local.state)},entries);
   assert.equal(local.state.levels.lead_vocals,.05); // +/- replaces the remembered nonzero level.
   local.command('lead',{level:.35},entries);
   assert.deepEqual(local.state.levels,{instrumental:1,backing_vocals:1,lead_vocals:.35});
   assert.equal(new LocalPlayback(local.save()).state.levels.lead_vocals,.35);
-  const initial=new LocalPlayback(); initial.command('toggle_lead',{},[]);
+  const initial=new LocalPlayback(); initial.command('lead',{level:leadLevel(initial.state)},[]);
   assert.equal(initial.state.levels.lead_vocals,1); // No previous nonzero setting yet.
   p.clear();
 });
@@ -890,7 +1542,11 @@ test('skip intro lands at the baked count-in and seeks all stems without resetti
     assert.equal(p.introSkipTarget(7.25),12.25);
     assert.equal(p.introSkipTarget(12.24),12.25); // Stay available until the count-in starts.
     for (const position of [-1,12.25,16.25,19,NaN]) assert.equal(p.introSkipTarget(position),null);
-    const oldSources=[...p.sources], target=p.introSkipTarget(local.position());
+    p.context.currentTime=p.anchor+10;
+    const oldSources=[...p.sources], target=p.introSkipTarget();
+    p.context.currentTime=p.anchor+13;
+    assert.ok(local.position()<target); // The display tick has not caught up.
+    assert.equal(p.introSkipTarget(),null);
     local.command('seek',{entry_id:entry.id,position:target},[entry]);
     await p.apply({...local.state,current_id:entry.id},0);
     assert.ok(oldSources.every(source=>source.stopped));
@@ -1097,6 +1753,13 @@ test('late audio recovery cannot undo pause, seek, song replacement, or disposal
       let current;
       if (action==='seek') current=p.apply({...state,position:12},clockOffset());
       p.context.state=action==='dispose'?'closed':'running';
+      if (action==='pause') {
+        // The display must update the remote even though playback has no timer now.
+        let reported;
+        p.onSoundChange=()=>{reported=p.context.state;};
+        p.context.onstatechange();
+        assert.equal(reported,'running');
+      }
       p.context.dispatchEvent(new Event('statechange'));
       await stale; await current;
       if (action==='seek') {
@@ -1194,20 +1857,38 @@ test('native video startup must resolve before scheduling any audio; stale start
   p.clear();
 });
 
-test('seeking waits for the requested frame and does not retarget a slow decoder', async () => {
+test('a slow seek wakes the muted decoder once and still waits for the requested frame', async t => {
   const p=setup(); await p.unlock(); await p.load(song);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const play=t.mock.method(p.video,'play');
   let position=0, seeks=0, finished=false;
   Object.defineProperty(p.video,'currentTime',{configurable:true,get:()=>position,
     set:value=>{position=value;seeks++;p.video.seeking=true;}});
   const loading=p.load(song,12).then(()=>{finished=true;});
   await settled();
+  p.video.readyState=1;
+  t.mock.timers.tick(2000);
+  p.video.readyState=4;
   for (let i=0;i<5;i++) p.video.dispatchEvent(new Event('canplay'));
+  assert.equal(play.mock.callCount(),0);
+  t.mock.timers.tick(2000);
+  p.video.dispatchEvent(new Event('canplay'));
+  t.mock.timers.tick(2000);
   await settled();
+  assert.equal(play.mock.callCount(),1); assert.equal(p.video.paused,true);
   assert.equal(seeks,1); assert.equal(finished,false); assert.equal(p.sources.length,0);
   p.video.seeking=false; p.video.dispatchEvent(new Event('seeked'));
   await loading; await p.apply({...state,position:12},clockOffset());
   assert.equal(seeks,1); assert.equal(p.sources.length,3);
-  p.clear();
+  assert.ok(p.sources.every(source=>source.started[1]===12));
+  p.stop();
+  const cancelled=p.load(song,4);
+  await settled(); p.clear();
+  const calls=play.mock.callCount();
+  t.mock.timers.tick(2000);
+  await cancelled;
+  assert.equal(play.mock.callCount(),calls);
+  assert.equal(p.sources.length,0);
 });
 
 test('video startup rejection or timeout freezes the room and exposes a retryable error', async t => {
@@ -1221,8 +1902,8 @@ test('video startup rejection or timeout freezes the room and exposes a retryabl
     await settled();
     if (failure==='timeout') t.mock.timers.tick(15000);
     await starting;
-    assert.equal(p.sources.length,0); assert.equal(p.anchor,null); assert.equal(p.unlocked,false);
-    assert.deepEqual(waiting,[[3,100]]); assert.equal(errors.length,1);
+    assert.equal(p.sources.length,0); assert.equal(p.anchor,null); assert.equal(p.unlocked,true);
+    assert.deepEqual(waiting,[]); assert.equal(errors.length,1);
     t.mock.timers.reset(); p.clear();
   }
 });
@@ -1240,21 +1921,65 @@ test('readiness priming is shared across state updates and reused when the room 
   p.clear();
 });
 
-test('stems begin together; mode and volume changes do not restart or seek', async () => {
+test('a late audio start cannot play after a tab handoff, even before the storage event arrives', async () => {
+  const tab=browserTabs(), owner=tab('owner'), peer=tab('peer');
+  await owner.acquire(); owner.write({playing:true});
+  const session=owner.record.session, p=setup();
+  try {
+    await p.unlock(); await p.load(song);
+    let release;
+    p.prepareVideo=()=>new Promise(resolve=>{release=resolve;});
+    const pending=p.apply(state,clockOffset(),()=>owner.owns(session));
+    await settled();
+    owner.suspend({playing:true,position:12}); await peer.acquire();
+    release(); await pending;
+    assert.equal(p.sources.length,0);
+    assert.equal(p.video.paused,true);
+    assert.equal(p.outputStart(song,state.started_at),null);
+    assert.equal(owner.read().playback.position,12);
+  } finally { p.clear(); }
+});
+
+test('the remote clock starts after audio preparation and preserves the full count-in', async t => {
+  t.mock.timers.enable({apis:['Date'],now:100000});
+  const p=setup(), start={...state,position:0,started_at:103};
+  let release;
+  p.pitchFactory=async()=>({input:{},setPitch(){},stop(){},prepare:()=>new Promise(resolve=>{release=resolve;})});
+  try {
+    await p.unlock(); await p.load(song);
+    p.context.outputLatency=.25;
+    const playing=p.apply(start,0);
+    await settled();
+    p.context.currentTime+=5; t.mock.timers.tick(5000);
+    assert.equal(p.outputStart(song,103),null);
+    assert.equal(p.position(),0);
+    release(); await playing;
+    assert.equal(p.outputStart(song,103),null);
+    assert.equal(p.position(),-3.25);
+    t.mock.timers.tick(4250); p.context.currentTime+=4.25;
+    assert.equal(p.outputStart(song,103),108.25);
+    assert.equal(p.position(),1);
+    assert.equal(p.outputStart(song,104),null);
+    p.suspend();
+    assert.equal(p.outputStart(song,103),null);
+  } finally { p.clear(); }
+});
+
+test('stems begin together and changing their levels does not restart or seek', async () => {
   const p=setup();await p.unlock();await p.load(song);await p.apply(state,clockOffset());
   assert.equal(p.sources.length,3);
   assert.deepEqual(p.sources.map(s=>s.started),[p.sources[0].started,p.sources[0].started,p.sources[0].started]);
   assert.deepEqual(p.gains.map(g=>g.gain.value),[1,1,0]);
   const originalSources=[...p.sources], originalPosition=p.video.currentTime;
-  await p.apply({...state,mix:'instrumental'},clockOffset());p.setVolume(.4);
+  await p.apply({...state,levels:{...state.levels,backing_vocals:0}},clockOffset());
   assert.deepEqual(p.sources,originalSources);assert.equal(p.video.currentTime,originalPosition);
-  assert.deepEqual(p.gains.map(g=>g.gain.value),[1,0,0]);assert.equal(p.master.gain.value,.4);
-  await p.apply({...state,mix:'original'},clockOffset());
+  assert.deepEqual(p.gains.map(g=>g.gain.value),[1,0,0]);
+  await p.apply({...state,levels:{...state.levels,lead_vocals:1}},clockOffset());
   assert.deepEqual(p.gains.map(g=>g.gain.value),[1,1,1]);assert.deepEqual(p.sources,originalSources);
-  await p.apply({...state,mix:'custom',levels:{instrumental:.8,backing_vocals:.35,lead_vocals:.2}},clockOffset());
+  await p.apply({...state,levels:{instrumental:.8,backing_vocals:.35,lead_vocals:.2}},clockOffset());
   assert.deepEqual(p.gains.map(g=>g.gain.value),[.8,.35,.2]);
   assert.deepEqual(p.sources,originalSources);assert.equal(p.video.currentTime,originalPosition);
-  assert.equal(p.master.gain.value,.4);
+  assert.equal(p.master.gain.value,1);
   p.setLevels({backing_vocals:0});
   assert.deepEqual(p.gains.map(g=>g.gain.value),[.8,0,.2]);
   await p.apply({...state,levels:{instrumental:0,backing_vocals:0,lead_vocals:0}},clockOffset());
@@ -1870,7 +2595,7 @@ test('a missing window drains already rendered audio before reporting buffering'
     // still in window 0. A mix change must not cause an early rebuffer.
     assert.ok(p.hasAudio(p.position()));
     await p.load({...song,duration:80},p.position());
-    await p.apply({...state,position:0,mix:'original'},clockOffset());
+    await p.apply({...state,position:0,levels:{...state.levels,lead_vocals:1}},clockOffset());
     assert.deepEqual(waiting,[]);
     assert.equal(p.anchor,anchor);
     p.context.currentTime=anchor+8.19; frame(); frame();
@@ -2020,3 +2745,740 @@ for (const outcome of ['recovers', 'stays stuck', 'cancelled']) {
     } finally { p.clear(); for (const resolve of pending) resolve(); globalThis.fetch=fetchAudio; }
   });
 }
+
+function remoteDisplay({post = async () => {}} = {}) {
+  const ran=[], sent=[], left=[], live={entry:'a', locked:false, noPitch:false, position:0, started_at:null, server:100};
+  let opened=0;
+  const ids=new Map(), inbox=[];
+  const display=new RemoteDisplay('secret-key', async (path,body) => {
+    if (path.endsWith('/leave')) { left.push(body); return {left:true}; }
+    if (path.endsWith('/claim')) return inbox.splice(0);
+    sent.push({path,...body}); return post(body);
+  }, {
+    nextGeneration:()=>++opened, owns:()=>true,
+    state:() => ({phase:'playing',entry_id:live.entry,selection:1,position:live.position,started_at:live.started_at}),
+    locked:() => live.locked, pitchUnavailable:() => live.noPitch,
+    run:action => { ran.push(action); if (action==='next') live.entry='b'; return true; },
+  }, () => live.server - Date.now()/1000);
+  display.start('tab'); display.resync();
+  const receive=(command_id,action,extra={}) => {
+    if (!ids.has(command_id)) ids.set(command_id,ids.size+1);
+    const item={command_id,session:display.session,order:ids.get(command_id),action,entry_id:'a',
+      selection:1,revision:0,remaining_ms:5000,...extra};
+    inbox.push(item);
+    return display.receive({session:item.session,through:ids.size});
+  };
+  const results=() => Object.fromEntries(sent.flatMap(body=>body.results || []).map(item=>[item.command_id,item.status]));
+  return {display,ran,sent,left,live,receive,results};
+}
+test('a display runs each remote command once, for the right song, in time, and only for its own session', async () => {
+  const {display,ran,live,receive,results}=remoteDisplay();
+  await Promise.all([receive('n1','next'), receive('n2','next'), receive('n1','next')]);
+  assert.deepEqual(ran,['next']); // A double tap must not skip two songs.
+  await receive('late','pause',{entry_id:'b',remaining_ms:0});
+  await receive('old-tab','pause',{entry_id:'b',session:'other'});
+  await receive('pitch-old','pitch',{pitch_semitones:2});
+  live.noPitch=true; await receive('pitch','pitch',{entry_id:'b',pitch_semitones:2});
+  await receive('lead-old','lead',{level:.5}); // A late lead for the last song must not touch this one.
+  await receive('lead','lead',{entry_id:'b',level:.5});
+  assert.deepEqual(ran,['next','lead']);
+  live.entry=null; await receive('waiting','lead',{entry_id:undefined,level:.4}); // Both empty: waiting to sing.
+  assert.deepEqual(ran,['next','lead','lead']);
+  await settled();
+  assert.deepEqual(results(),{n1:'applied',n2:'stale',late:'expired','pitch-old':'stale',pitch:'unavailable','lead-old':'stale',lead:'applied',waiting:'applied'});
+  display.stop();
+  await receive('closed','pause',{entry_id:null});
+  assert.deepEqual(ran,['next','lead','lead']);
+});
+
+test('a delayed claim cannot override a newer local action in the same group', async () => {
+  const {display,ran,live,receive,results}=remoteDisplay();
+  const seek=receive('seek','seek',{position:18});
+  display.local('seek'); await seek;
+  const play=receive('play','play',{revision:1});
+  display.local('pause'); await play;
+  const later=receive('later','seek',{position:52,revision:2});
+  display.local('lead'); live.server+=3600; await later;
+  const other=receive('other','restart',{revision:2});
+  live.entry='b'; await other; await settled();
+  assert.deepEqual(ran,['seek']);
+  assert.deepEqual(results(),{seek:'stale',play:'stale',later:'applied',other:'stale'});
+});
+
+test('claim time consumes the remaining lifetime even if a room timestamp is also delayed', async t => {
+  const {display,live,receive,results,ran}=remoteDisplay();
+  let elapsed=0;
+  t.mock.method(performance,'now',()=>elapsed);
+  t.mock.method(Date,'now',()=>3600000+elapsed);
+  const late=receive('late','next');
+  elapsed+=5500; live.server-=3600;
+  await late; await receive('pause','pause'); await settled();
+  assert.deepEqual(ran,['pause']);
+  assert.deepEqual(results(),{late:'expired',pause:'applied'});
+  display.stop();
+});
+
+test('a claim cannot hold up pause after timeout, wake or a new session', async () => {
+  const {display,ran,receive,results}=remoteDisplay();
+  const send=display.send, blocked=[];
+  display.send=async (...args)=>{
+    const response=await send(...args);
+    if (args[0].endsWith('/claim')) await new Promise(resolve=>blocked.push(resolve));
+    return response;
+  };
+  const seek=receive('old','seek',{position:18}); await settled();
+  display.stop(); display.start('tab'); display.resync();
+  const woke=receive('woke','restart'); await settled(); display.cancelClaims();
+  const timedOut=receive('delayed','next'); await settled(); display.claiming.abort();
+  const press=receive('pause','pause'); await settled();
+  blocked.pop()(); await press;
+  for (const release of blocked) release();
+  await Promise.all([seek,woke,timedOut]); await settled();
+  assert.deepEqual(ran,['pause']);
+  assert.deepEqual(results(),{pause:'applied'});
+});
+
+test('a display without sound permission refuses to start but still pauses, removes and adjusts levels', async () => {
+  const {ran,live,receive,results}=remoteDisplay(); live.locked=true;
+  for (const action of ['play','restart','next','seek']) await receive(action,action);
+  for (const action of ['pause','lead','pitch','remove']) await receive(action,action);
+  await settled();
+  assert.deepEqual(ran,['pause','lead','pitch','remove']);
+  assert.deepEqual(['play','restart','next','seek'].map(id=>results()[id]),Array(4).fill('locked'));
+});
+
+test('a display reports only changes, one request at a time, and recovers a dropped report', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let fail=false, release;
+  const {display,sent,live,receive}=remoteDisplay({post:() => fail ? Promise.reject(new Error('offline')) : new Promise(done => { release=done; })});
+  display.report(); display.report(); live.position=5; display.report();
+  assert.equal(sent.length,1);
+  release(); await settled();
+  assert.deepEqual(sent.map(body=>body.position),[0,5]); // Only the latest waiting state.
+  release(); await settled();
+  display.report(); assert.equal(sent.length,2);
+  live.started_at=Date.now()/1000; display.report(); release(); await settled();
+  assert.ok(Math.abs(sent[2].started_at-100)<1); // Remotes share the server's clock.
+  live.server+=.004; display.report(); assert.equal(sent.length,3); // A refined offset is not news.
+  fail=true; live.position=9; await receive('p','pause'); await settled();
+  assert.equal(sent.length,4);
+  display.report(); assert.equal(sent.length,4);
+  fail=false; t.mock.timers.tick(1000);
+  assert.deepEqual(sent[4].results,[{command_id:'p',status:'applied'}]);
+  release(); await settled();
+  // A reopened connection may have lost this display; it reports again, and
+  // toggling the same session off and on must not restart the sequence.
+  display.resync(); release(); await settled();
+  display.stop(); display.start('tab'); display.report();
+  assert.equal(sent.length,6); // A new session waits for its stream before reporting.
+  display.resync(); release(); await settled();
+  assert.deepEqual(sent.map(body=>body.seq),sent.map((_,index)=>index));
+  assert.equal(sent.length,7);
+  fail=true; display.resync(); await settled();
+  for (let i=0;i<60;i++) { display.report(); t.mock.timers.tick(500); await settled(); }
+  assert.equal(sent.length,12); // Back off at 1, 2, 4 and 8 s, however often playback ticks.
+  assert.equal(display.delayed,true);
+  assert.deepEqual(display.role(),{});
+  fail=false; display.resync();
+  assert.equal(sent.length,12); // Reopening SSE doesn't reset the backoff or prove a POST succeeded.
+  assert.deepEqual(display.role(),{});
+  t.mock.timers.tick(1000); assert.equal(sent.length,13); release(); await settled();
+  assert.deepEqual(display.role(),{display_session:display.session});
+});
+
+function remoteControl(options={}) {
+  const sent=[], room={entries:[{id:'a',job_id:'ja',title:'A',status:'completed',duration:100}],library:[{id:'L',job_id:'jb',title:'B',status:'completed',duration:50}]};
+  const tv=(state={},extra={}) => ({id:'tv',name:'Mac',session:'s1',results:[],...extra,
+    state:{playing:true,phase:'playing',entry_id:'a',selection:1,revisions:{transport:0,pitch:0,lead:0},job_id:'ja',position:10,started_at:null,lead:0,lead_restore:.6,pitch:0,intro_start:null,...state}});
+  let ids=0;
+  const control=new RemoteControl({send:async (path,body) => { sent.push({path,...body}); }, changed:() => control.reconcile(room), newId:() => `c${++ids}`, ...options});
+  const receive=(...displays) => control.receive({displays});
+  return {control,room,sent,tv,receive};
+}
+
+test('a remote shows the display clock and songs that already left the queue', t => {
+  t.mock.timers.enable({apis:['Date'],now:1_000_000});
+  const {control,room,receive,tv}=remoteControl({clockOffset:() => 50});
+  assert.equal(control.phase,'offline'); assert.equal(control.entry,null);
+  receive(tv({started_at:1045}));
+  assert.equal(control.entry.title,'A'); assert.equal(control.state.playing,true);
+  assert.equal(control.position(),15); // 10 + (1000 + 50 - 1045)
+  t.mock.timers.tick(2000); assert.equal(control.position(),17);
+  receive(tv({phase:'paused',entry_id:'gone',job_id:'jb'}));
+  assert.equal(control.reconcile(room).current_id,'gone'); assert.equal(control.entry.title,'B'); assert.equal(control.position(),10);
+  // Intent, not sound: a display that lost sound still means to play and can be paused.
+  receive(tv({phase:'locked',started_at:1045}));
+  assert.equal(control.state.playing,true); assert.equal(control.toggleAction(),'pause'); assert.equal(control.position(),10);
+  receive(tv({phase:'paused',playing:false})); assert.equal(control.state.playing,false); assert.equal(control.toggleAction(),'play');
+});
+
+test('losing the remote stream freezes the reported song and invalidates queued and held controls', async t => {
+  t.mock.timers.enable({apis:['Date'],now:100000});
+  const {control,receive,tv,sent}=remoteControl();
+  receive(tv({started_at:98,lead:.6}));
+  const held=control.target();
+  const lead=control.command('lead',{level:.8}), seek=control.command('seek',{position:90});
+  control.receive(null);
+  assert.deepEqual(await Promise.all([lead,seek]),['offline','offline']);
+  assert.equal(control.phase,'reconnecting');
+  assert.equal(control.entry.id,'a');
+  assert.equal(control.state.levels.lead_vocals,.6);
+  t.mock.timers.tick(4000);
+  assert.equal(control.position(),12);
+  assert.equal(await control.command('remove',{entry_id:'a'}),'offline');
+  receive(tv({started_at:98}));
+  assert.equal(control.position(),16);
+  assert.equal(control.toggleAction(),'pause');
+  assert.equal(await control.command('pause',{target:held}),'stale');
+  assert.deepEqual(sent,[]);
+});
+
+test('a remote keeps its chosen display and never switches to another one by itself', async () => {
+  const chosen=[];
+  const {control,receive,tv,sent}=remoteControl({choose:id => chosen.push(id)});
+  receive(tv({},{id:'one'}),tv({},{id:'two'}));
+  assert.equal(control.phase,'choose'); assert.equal(await control.command('pause'),'offline');
+  control.select('two'); receive(tv({},{id:'one'}));
+  assert.equal(control.phase,'offline'); assert.equal(control.entry.id,'a');
+  assert.equal(await control.command('next'),'offline'); assert.deepEqual(sent,[]);
+  receive(tv({},{id:'one'}),tv({},{id:'two'})); assert.equal(control.phase,'playing'); assert.deepEqual(chosen,['two']);
+});
+
+test('a remote sends absolute values, shows them while waiting, and restores reality without an answer', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {control,receive,tv,sent}=remoteControl();
+  receive(tv());
+  const lead=control.command('lead',{level:leadLevel(control.state)});
+  assert.equal(control.state.levels.lead_vocals,.6); await settled();
+  assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',selection:1,revision:0,action:'lead',entry_id:'a',level:.6});
+  receive(tv({lead:.6},{results:[{command_id:'c1',status:'applied'}]}));
+  assert.equal(await lead,'applied'); assert.equal(control.state.levels.lead_vocals,.6);
+  const seek=control.command('seek',{position:90}); assert.equal(control.position(),90);
+  t.mock.timers.tick(3000);
+  assert.equal(await seek,'timeout'); assert.equal(control.position(),10);
+  const pitch=control.command('pitch',{pitch_semitones:2}); assert.equal(control.state.pitch_semitones,2); await settled();
+  receive(tv({},{results:[{command_id:'c3',status:'unavailable'}]}));
+  assert.equal(await pitch,'unavailable'); assert.equal(control.state.pitch_semitones,0);
+  // A value requested for one song is not shown once the display moved on.
+  const lead2=control.command('lead',{level:1}); assert.equal(control.state.levels.lead_vocals,1);
+  receive(tv({entry_id:'L',job_id:'jb'})); assert.equal(control.state.levels.lead_vocals,0);
+  receive(tv({},{results:[{command_id:'c4',status:'stale'}]})); assert.equal(await lead2,'stale');
+  // The wait ends on time even when the request itself hangs.
+  const {control:slow,receive:hear}=remoteControl({send:() => new Promise(() => {})});
+  hear(tv()); const hung=slow.command('seek',{position:90}); assert.equal(slow.position(),90);
+  t.mock.timers.tick(3000); assert.equal(await hung,'timeout'); assert.equal(slow.position(),10);
+  const {control:broken,receive:get}=remoteControl({send:async () => { throw new Error('播放屏已断开'); }});
+  get(tv()); assert.equal(await broken.command('pause'),'播放屏已断开'); assert.equal(broken.state.playing,true);
+});
+
+test('a remote sends its commands one at a time, in the order they were pressed', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const answers=[];
+  const {control,receive,tv,sent}=remoteControl();
+  control.send=async (path,body) => { sent.push(body.command_id); await new Promise((resolve,reject) => answers.push({resolve,reject})); };
+  receive(tv({lead:1}));
+  void control.command('lead',{level:.95}); void control.command('lead',{level:.9}); void control.command('pause');
+  await settled();
+  assert.deepEqual(sent,['c1']); // A slow first request is not overtaken.
+  answers.shift().reject(new Error('网络错误')); await settled();
+  assert.deepEqual(sent,['c1','c2']); // A failed one does not hold the rest back.
+  answers.shift().resolve(); await settled();
+  assert.deepEqual(sent,['c1','c2','c3']);
+  // A command whose display was switched away by its turn stays home, even
+  // if the same display is chosen back before then.
+  receive(tv(),tv({},{id:'other'}));
+  const away=control.command('pause'); control.select('other'); control.select('tv');
+  assert.equal(await away,'stale'); answers.shift().resolve(); await settled();
+  assert.deepEqual(sent,['c1','c2','c3']);
+  // So does one whose wait ran out behind slow requests: the phone already
+  // showed it unconfirmed, and pressing again is what sends it.
+  void control.command('pitch',{pitch_semitones:1}); void control.command('pitch',{pitch_semitones:2}); await settled();
+  t.mock.timers.tick(2000); const late=control.command('next');
+  answers.shift().resolve(); await settled();
+  assert.deepEqual(sent,['c1','c2','c3','c5','c6']);
+  t.mock.timers.tick(3000); assert.equal(await late,'timeout');
+  answers.shift().resolve(); await settled();
+  assert.deepEqual(sent,['c1','c2','c3','c5','c6']); assert.equal(answers.length,0);
+  void control.command('next'); await settled();
+  assert.deepEqual(sent,['c1','c2','c3','c5','c6','c8']);
+  t.mock.timers.tick(3000);
+});
+
+test('a matching receipt unblocks the next POST even when the first HTTP response has not arrived', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const late of [false,true]) {
+    const {control,receive,tv,sent}=remoteControl();
+    let reject;
+    control.send=(path,body)=>{
+      sent.push(body.action);
+      if (body.action==='play') return new Promise((_,fail)=>{reject=fail;});
+    };
+    receive(tv({playing:false,phase:'paused'}));
+    const play=control.command('play');
+    await settled();
+    if (late) t.mock.timers.tick(3000);
+    const pause=control.command('pause');
+    receive(tv({},{results:[{command_id:'other',status:'applied'}]}));
+    await settled();
+    assert.deepEqual(sent,['play']);
+    receive(tv({},{results:[{command_id:'c1',status:'applied'}]}));
+    assert.equal(await play,late?'timeout':'applied');
+    await settled();
+    assert.deepEqual(sent,['play','pause']);
+    reject(new Error('lost HTTP reply'));
+    receive(tv({playing:false,phase:'paused'},{results:[{command_id:'c2',status:'applied'}]}));
+    assert.equal(await pause,'applied');
+    assert.equal(control.toggleAction(),'play');
+  }
+});
+
+test('two play button taps reverse each other even while the first display report is in flight', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1_000_000});
+  for (const playing of [false,true]) {
+    const {control,receive,tv,sent}=remoteControl(), button={};
+    const start={phase:playing?'playing':'paused',playing,position:37};
+    receive(tv(start));
+    bindAimedButton(button,(_, target, action) => control.command(action,{target}),() => control.target(),() => control.toggleAction());
+    button.onpointerdown(); button.onclick({detail:1});
+    t.mock.timers.tick(200);
+    assert.equal(control.position(),37);
+    assert.equal(control.state.playing,!playing);
+    button.onclick({detail:0}); // the same control from the keyboard
+    await settled();
+    assert.deepEqual(sent.map(c => c.action),playing?['pause','play']:['play','pause']);
+    receive(tv({phase:playing?'paused':'loading',playing:!playing,position:37},{results:[{command_id:'c1',status:'applied'}]}));
+    assert.equal(control.state.playing,playing);
+    receive(tv({...start,position:37.4},{results:[{command_id:'c2',status:'applied'}]}));
+    assert.equal(control.state.playing,playing);
+    assert.equal(control.position(),37.4);
+  }
+});
+
+test('releasing a held pause cannot resume the display after another phone paused it', async () => {
+  const {control,receive,tv,sent}=remoteControl(), button={};
+  receive(tv());
+  bindAimedButton(button,(_,target,action) => control.command(action,{target}),
+    () => control.target(),() => control.toggleAction());
+  button.onpointerdown();
+  receive(tv({phase:'paused',playing:false}));
+  button.onclick({detail:1});
+  await settled();
+  assert.deepEqual(sent.map(c=>c.action),['pause']);
+  receive(tv({phase:'paused',playing:false},{results:[{command_id:'c1',status:'applied'}]}));
+});
+
+test('local transport changes retract an obsolete seek but keep a pending lead adjustment', async () => {
+  const {control,receive,tv,sent}=remoteControl();
+  receive(tv());
+  const old=control.target();
+  const seek=control.command('seek',{position:18}), lead=control.command('lead',{level:.4});
+  const state={position:52,revisions:{transport:1,pitch:0,lead:0}};
+  receive(tv(state));
+  assert.equal(control.position(),52);
+  assert.equal(control.state.levels.lead_vocals,.4);
+  assert.equal(await control.command('remove',{target:old,remove_id:'b'}),'stale');
+  assert.equal(await seek,'stale');
+  await settled();
+  assert.deepEqual(sent.map(c=>c.action),['lead']);
+  receive(tv({...state,lead:.4},{results:[{command_id:'c2',status:'applied'}]}));
+  assert.equal(await lead,'applied');
+});
+
+test('a missing earlier result cannot override a later display report or count as success', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {control,receive,tv}=remoteControl();
+  const paused={phase:'paused',playing:false};
+  receive(tv(paused));
+  const play=control.command(control.toggleAction()), pause=control.command(control.toggleAction());
+  await settled();
+  receive(tv(paused,{results:[{command_id:'c2',status:'applied'}]}));
+  assert.equal(await pause,'applied');
+  assert.equal(control.toggleAction(),'play');
+  t.mock.timers.tick(3000); assert.equal(await play,'timeout');
+});
+
+test('a remote can preview a position but only the display can start its clock', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1_000_000});
+  const {control,receive,tv,sent}=remoteControl();
+  const playing={started_at:1_000,intro_start:18};
+  receive(tv(playing));
+  for (const [action,extra,target] of [['seek',{position:30},30],['restart',{},0],['skip_intro',{},18]]) {
+    const pending=control.command(action,extra); await settled();
+    t.mock.timers.tick(500);
+    assert.equal(control.position(),target);
+    assert.equal(control.introSkipTarget(),null);
+    receive(tv(playing,{results:[{command_id:sent.at(-1).command_id,status:'failed'}]}));
+    assert.equal(await pending,'failed');
+    assert.equal(control.introSkipTarget(),18);
+  }
+  const seek=control.command('seek',{position:90}), pause=control.command('pause'); await settled();
+  assert.equal(control.position(),90);
+  receive(tv(playing,{results:[{command_id:'c4',status:'failed'}]}));
+  assert.equal(await seek,'failed');
+  t.mock.timers.tick(500);
+  assert.equal(control.position(),11.5); // the pause must not keep a rejected seek
+  assert.equal(control.introSkipTarget(),null);
+  receive(tv({phase:'paused',playing:false,position:12},{results:[{command_id:'c5',status:'applied'}]}));
+  assert.equal(await pause,'applied'); assert.equal(control.position(),12);
+});
+
+test('returning to a song never revives old gestures or queued commands, but a sent next can finish', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {control,receive,tv,sent}=remoteControl();
+  let release;
+  control.send=(path,body) => { sent.push(body); return new Promise(done => { release=done; }); };
+  receive(tv());
+  const held=control.target(), next=control.command('next'), queued=control.command('pitch',{pitch_semitones:2});
+  await settled();
+  receive(tv({entry_id:'L',job_id:'jb'}));
+  receive(tv({entry_id:'L',job_id:'jb'},{results:[{command_id:'c1',status:'applied'}]}));
+  assert.equal(await next,'applied');
+  receive(tv()); release(); await settled();
+  assert.equal(control.state.pitch_semitones,0);
+  assert.deepEqual(sent.map(c => c.action),['next']);
+  assert.equal(await queued,'stale');
+  assert.equal(await control.command('pause',{target:held}),'stale');
+});
+
+test('a command already on its way cannot affect a new selection of the same song', async () => {
+  const {control,receive,room,tv,sent}=remoteControl();
+  const {display,ran,results,receive:deliver}=remoteDisplay();
+  const local=new LocalPlayback();
+  local.reconcile(room);
+  display.host.state=() => ({entry_id:local.entry?.id,selection:local.selection});
+  const report=() => receive(tv(display.host.state(),{session:display.session}));
+  report();
+  const held=control.target(), answer=control.command('seek',{position:90}); await settled();
+  const running=deliver(sent[0].command_id,'seek',sent[0]);
+  local.reconcile({entries:[]}); local.reconcile(room);
+  report(); // No report of the intervening empty queue reached the phone.
+  assert.equal(control.position(),10);
+  assert.equal(await control.command('pause',{target:held}),'stale');
+  await running; await settled();
+  assert.deepEqual(ran,[]);
+  assert.equal(results().c1,'stale');
+  receive(tv(display.host.state(),{session:display.session,results:[{command_id:'c1',status:results().c1}]}));
+  assert.equal(await answer,'stale');
+});
+
+test('only the addressed display session can acknowledge an operation', async () => {
+  const {control,receive,tv}=remoteControl();
+  receive(tv());
+  const result=control.command('pitch',{pitch_semitones:1}); await settled();
+  const results=[{command_id:'c1',status:'applied'}];
+  receive(tv(),tv({},{id:'other',results}));
+  assert.equal(control.state.pitch_semitones,1);
+  receive(tv({},{session:'s2',results}));
+  assert.equal(await result,'stale');
+  assert.equal(control.state.pitch_semitones,0);
+});
+
+test('remote pitch taps step from what is shown and keep their place before a later press', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {control,receive,tv,sent}=remoteControl();
+  const up={}, down={};
+  for (const [button,step] of [[up,1],[down,-1]])
+    bindAimedButton(button,(_,target,pitch_semitones) => control.command('pitch',{pitch_semitones,target}),
+      () => control.target('pitch'),() => stepPitch(control.state,step));
+  const tap=button => { button.onpointerdown(); button.onclick({detail:1}); };
+  const sends=() => sent.splice(0).map(body => body.pitch_semitones ?? body.action);
+  receive(tv());
+  // The display answers none of these in time, and still every tap counts.
+  tap(up); tap(down); await settled();
+  assert.deepEqual(sends(),[1,0]);
+  t.mock.timers.tick(3000); await settled();
+  assert.deepEqual(sends(),[]);
+  tap(up); tap(up); void control.command('pause'); await settled();
+  assert.deepEqual(sends(),[1,2,'pause']);
+  t.mock.timers.tick(3000); await settled(); // Unanswered, so the real pitch is shown again,
+  tap(down); await settled(); assert.deepEqual(sends(),[-1]); // and is what the next tap steps from.
+  t.mock.timers.tick(3000); await settled();
+  for (let i=0; i<8; i++) tap(up);
+  await settled(); assert.deepEqual(sends(),[1,2,3,4,5,6,6,6]);
+  t.mock.timers.tick(3000); await settled();
+  // A song change during the press leaves the next song alone.
+  up.onpointerdown(); receive(tv({entry_id:'L',job_id:'jb'})); up.onclick({detail:1}); await settled();
+  assert.deepEqual(sends(),[]);
+});
+
+test('adjustments leave a failed player alone and can return to the original key without a pitch processor', async () => {
+  const {display,live,receive,ran,results}=remoteDisplay();
+  display.host.prepare=()=>assert.fail('commands must never wait for media');
+  await receive('level','lead',{level:.5});
+  await receive('preset','pitch',{pitch_semitones:3});
+  live.noPitch=true;
+  await receive('shift','pitch',{pitch_semitones:2});
+  await receive('reset','pitch',{pitch_semitones:0});
+  await settled();
+  assert.deepEqual(ran,['lead','pitch','pitch']);
+  assert.deepEqual(results(),{level:'applied',preset:'applied',shift:'unavailable',reset:'applied'});
+  await receive('retry','play');
+  assert.equal(ran.at(-1),'play');
+});
+
+test('a remote command waiting its turn is dropped when its song or tab is gone by then', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const [displays,status] of [[tv => [tv({entry_id:'L',job_id:'jb'})],'stale'],[tv => [tv({},{session:'s2'})],'stale'],[() => [],'offline']]) {
+    const {control,receive,tv,sent}=remoteControl();
+    let arrive; control.send=(path,body) => { sent.push(body.action); return new Promise(resolve => { arrive=resolve; }); };
+    receive(tv()); void control.command('pause'); const waiting=control.command('pitch',{pitch_semitones:1});
+    await settled(); receive(...displays(tv)); arrive();
+    assert.equal(await waiting,status); assert.deepEqual(sent,['pause']);
+  }
+});
+
+test('a remote lead switch turned off and on brings back the level just set, before the display reports it', async () => {
+  const {control,receive,tv,sent}=remoteControl();
+  receive(tv({lead:1,lead_restore:1}));
+  void control.command('lead',{level:.95}); void control.command('lead',{level:leadLevel(control.state)}); void control.command('lead',{level:leadLevel(control.state)});
+  await settled();
+  assert.deepEqual(sent.map(body => body.level),[.95,0,.95]);
+  // A level set for another song is not remembered for this one.
+  void control.command('lead',{level:.5}); receive(tv({entry_id:'L',job_id:'jb',lead:0,lead_restore:.8}));
+  void control.command('lead',{level:leadLevel(control.state)}); await settled();
+  assert.equal(sent.at(-1).level,.8);
+});
+
+test('a remote skip of a song still preparing stays a skip when it becomes ready before the display acts', async () => {
+  const entries=[{id:'first',job_id:'one',status:'queued'},{id:'second',job_id:'two',status:'completed'}];
+  const local=new LocalPlayback(); local.reconcile({entries}); local.command('play',{},entries);
+  const {display,receive:deliver}=remoteDisplay();
+  display.host.state=()=>({entry_id:local.entry?.id,selection:local.selection});
+  display.host.run=(action,extra)=>local.command(action,extra,entries);
+  const {control,receive,tv,sent}=remoteControl();
+  receive(tv({entry_id:'first',selection:local.selection,job_id:'one',phase:'waiting'},{session:display.session}));
+  void control.command('next',{entry_id:'first',waiting:true}); await settled();
+  entries[0].status='completed'; // Preparation finished while the command was in flight.
+  await deliver(sent[0].command_id, 'next', sent[0]); await settled();
+  assert.equal(local.entry.id,'second'); assert.deepEqual(local.pendingFinishes,[]); // Not recorded as sung.
+});
+
+test('the phone uses screen readiness for next even when its own room is ahead or behind', async () => {
+  for (const playable of [false,true]) {
+    const {control,room,receive,tv,sent}=remoteControl();
+    room.entries[0].status=playable ? 'running' : 'completed';
+    receive(tv({entry_status:playable ? 'completed' : 'queued',phase:playable ? 'playing' : 'waiting'}));
+    const button={};
+    bindSongButton(button,()=>control.entry,(entry,target)=>
+      control.command('next',{target,entry_id:entry.id,waiting:entry.status!=='completed'}),()=>control.target());
+    button.onpointerdown();
+    receive(tv({entry_status:'completed',phase:'playing'}));
+    button.onclick({detail:1,timeStamp:1});
+    await settled();
+    assert.equal(sent[0].entry_id,'a');
+    assert.equal(Boolean(sent[0].waiting),!playable);
+    control.receive(null);
+  }
+});
+
+test('turning remote control off withdraws at once, and turning it on again ignores anything sent meanwhile', async () => {
+  const {display,ran,left,receive}=remoteDisplay();
+  const first=display.session;
+  display.start('tab'); assert.equal(display.session,first); // A reconnection keeps its session.
+  display.stop(); display.stop(); await settled();
+  assert.deepEqual(left,[{session:first}]); // The cookie names the display; the key stays home.
+  display.start('tab');
+  assert.notEqual(display.session,first);
+  await display.receive({session:first,through:1});
+  await receive('now','pause');
+  assert.deepEqual(ran,['pause']);
+});
+
+test('a display proves its key only in a registration body, then reopens its stream', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let fail=true, reconnects=0; const stuck=[];
+  const {display,sent}=remoteDisplay({post:async body => { if (body.key && fail) throw new Error('offline'); }});
+  display.host.name=() => 'Mac'; display.host.reconnect=() => reconnects++; display.host.stuck=reason => stuck.push(reason);
+  assert.deepEqual(display.role(),{display_session:display.session});
+  display.register(); display.register(); await settled();
+  const registrations=() => sent.filter(body=>body.path.endsWith('/register'));
+  assert.equal(registrations().length,1); assert.equal(reconnects,0);
+  fail=false; t.mock.timers.tick(2000); await settled(); // Retry after a failed registration.
+  assert.deepEqual(registrations().map(({path,...body})=>body),Array(2).fill({key:'secret-key',session:display.session,name:'Mac',generation:display.generation,instance:display.instance}));
+  assert.equal(reconnects,1);
+  display.resync(); await settled(); // The reopened stream knows the display, and a report got through.
+  display.register(); await settled(); // A restarted server forgot it: prove the key again at once.
+  assert.equal(registrations().length,3); assert.equal(reconnects,2);
+  assert.ok(sent.filter(body=>!body.path.endsWith('/register')).every(body=>!('key' in body))); // Reports carry no key.
+  // The browser keeps no cookie, so the stream asks again after every success:
+  // each registration waits longer, and the display stops after a few.
+  for (const wait of [2000,4000,8000]) {
+    display.register(); await settled();
+    t.mock.timers.tick(wait-1); await settled();
+    const before=registrations().length;
+    t.mock.timers.tick(1); await settled();
+    assert.equal(registrations().length,before+1);
+  }
+  assert.deepEqual(stuck,[]);
+  display.register(); display.register(); t.mock.timers.tick(60000); await settled();
+  assert.equal(registrations().length,6); assert.equal(stuck.length,1); assert.match(display.stuck,/Cookie/);
+  display.resync(); await settled(); // Connected after all: no longer shown as stuck.
+  assert.equal(display.stuck,false); assert.deepEqual(stuck.slice(1),[null]);
+  display.stop(); display.start('tab'); assert.equal(display.stuck,false); // Turning it off and on tries again.
+  display.register(); await settled();
+  assert.equal(registrations().length,7);
+  // A registration the server refuses is not retried; a server error is.
+  display.stop(); display.start('tab');
+  const failing={status:500};
+  display.send=async (path,body) => { sent.push({path,...body}); throw Object.assign(new Error('服务暂时不可用'),failing); };
+  display.register(); await settled(); t.mock.timers.tick(2000); await settled();
+  assert.equal(registrations().length,9); assert.equal(display.stuck,false);
+  failing.status=422; t.mock.timers.tick(2000); await settled();
+  assert.equal(registrations().length,10); assert.equal(display.stuck,'服务暂时不可用');
+  t.mock.timers.tick(60000); await settled();
+  assert.equal(registrations().length,10);
+  display.stop(); assert.deepEqual(display.role(),{});
+});
+
+test('a display the server forgot while its stream stayed open registers again at once', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let forgotten=true, reconnects=0;
+  const {display,sent,receive}=remoteDisplay({post:async body => {
+    if (!body.key && forgotten) throw Object.assign(new Error('播放屏已断开'),{status:404});
+  }});
+  display.host.name=() => 'Mac'; display.host.reconnect=() => reconnects++;
+  await receive('kept','pause'); await settled();
+  const registrations=() => sent.filter(body=>body.path.endsWith('/register'));
+  assert.equal(registrations().length,1); assert.equal(reconnects,1); assert.equal(display.connected,false);
+  const reports=sent.filter(body=>body.path.endsWith('/state')).length;
+  display.report(); await settled();
+  assert.equal(sent.filter(body=>body.path.endsWith('/state')).length,reports); // Silent until the stream is back.
+  forgotten=false; display.resync(); await settled();
+  assert.deepEqual(sent.at(-1).results,[]); // Old receipts cannot be attributed to the replacement session.
+  // That report confirmed the session, so a later restart registers at once again.
+  forgotten=true; await receive('later','pause'); await settled();
+  assert.equal(registrations().length,2);
+});
+
+test('a failed request keeps its status whatever its body, so callers can tell a refusal from an outage', async t => {
+  const fetchJSON=globalThis.fetch;
+  t.after(() => { globalThis.fetch=fetchJSON; });
+  const reply=(body,status,type='application/json') => { globalThis.fetch=async () => new Response(body,{status,headers:{'Content-Type':type}}); };
+  reply('Forbidden',403,'text/plain');
+  await assert.rejects(request('/v1/remote/display/register',{session:'s'}),{status:403,message:'请求没有成功，请检查输入后重试'});
+  reply(JSON.stringify({detail:'播放屏已断开'}),404);
+  await assert.rejects(request('/v1/remote/display/state',{}),{status:404,message:'播放屏已断开'});
+  reply('<html>',200,'text/html'); // A success must still be readable.
+  await assert.rejects(request('/v1/room'),error => error.status === undefined);
+  reply(JSON.stringify({ok:true}),200);
+  assert.deepEqual(await request('/v1/room'),{ok:true});
+  // The display stops for the plain refusal, as for one with a JSON reason.
+  reply('Forbidden',403,'text/plain');
+  const stuck=[];
+  const display=new RemoteDisplay('secret-key',request,{name:() => 'Mac',owns:()=>true,nextGeneration:()=>1,stuck:reason => stuck.push(reason)});
+  display.start('tab'); display.register(); await settled();
+  assert.deepEqual(stuck,['请求没有成功，请检查输入后重试']);
+});
+
+test('a display whose reports keep missing its cookie waits longer each time, then stops and says so', async t => {
+  // The stream knows the session, yet every report is turned away: only a
+  // report that gets through may reset the waits.
+  t.mock.timers.enable({apis:['setTimeout']});
+  const stuck=[];
+  const {display,sent}=remoteDisplay({post:async body => {
+    if (!body.key) throw Object.assign(new Error('播放屏已断开'),{status:404});
+  }});
+  display.host.name=() => 'Mac'; display.host.stuck=reason => stuck.push(reason);
+  display.host.reconnect=() => display.resync(); // Each reopened stream says it is ready.
+  await settled(); // The first report already failed.
+  const registrations=() => sent.filter(body=>body.path.endsWith('/register')).length;
+  assert.equal(registrations(),1);
+  for (const wait of [2000,4000,8000]) {
+    t.mock.timers.tick(wait-1); await settled();
+    const before=registrations();
+    t.mock.timers.tick(1); await settled();
+    assert.equal(registrations(),before+1);
+  }
+  t.mock.timers.tick(60000); await settled();
+  assert.equal(registrations(),4); assert.equal(stuck.length,1); assert.match(display.stuck,/Cookie/);
+  display.report(); await settled(); // Playback ticks must not restart a refused registration.
+  assert.equal(sent.filter(body=>body.path.endsWith('/state')).length,5); // One report per reconnection, no more.
+});
+
+test('a late registration for an older opt-in never replaces the newer one', async () => {
+  const answers=[];
+  const {display,sent,left}=remoteDisplay({post:body => body.key ? new Promise(resolve => answers.push(resolve)) : undefined});
+  let reconnects=0;
+  display.host.name=() => 'Mac'; display.host.reconnect=() => reconnects++;
+  const registered=()=>sent.filter(body=>body.path.endsWith('/register')).map(body=>body.session);
+  display.register(); await settled();
+  const first=display.session;
+  display.stop(); display.start('tab'); display.register(); await settled();
+  assert.deepEqual(left,[{session:first}]);
+  assert.deepEqual(registered(),[first,display.session]);
+  answers.pop()(); await settled();
+  assert.equal(reconnects,1);
+  answers.pop()(); await settled();
+  assert.equal(reconnects,1); // Late response cannot reopen the old stream.
+  // A registration still waiting when remote control is turned off is never sent.
+  display.stop(); display.start('tab'); const third=display.session;
+  display.register(); display.stop(); await settled();
+  assert.ok(!registered().includes(third));
+});
+
+test('a display judges skipping the intro itself and reports when it has already passed', async () => {
+  const {ran,live,receive,results,display}=remoteDisplay();
+  display.host.run=action => { ran.push(action); return live.passed ? 'passed' : true; };
+  await receive('early','skip_intro');
+  live.passed=true; await receive('late','skip_intro');
+  live.locked=true; await receive('silent','skip_intro');
+  await settled();
+  assert.deepEqual(ran,['skip_intro','skip_intro']);
+  assert.deepEqual(results(),{early:'applied',late:'passed',silent:'locked'});
+});
+
+test('a queued remote step still aims at the display, tab and song it was pressed for', async () => {
+  const {control,receive,tv,sent}=remoteControl();
+  receive(tv({},{id:'one'}),tv({},{id:'two'}));
+  control.select('one');
+  const pressed=control.target('pitch');
+  control.select('two');
+  assert.equal(await control.command('pitch',{pitch_semitones:1,target:pressed}),'stale');
+  control.select('one'); receive(tv({entry_id:'L',job_id:'jb'},{id:'one'}),tv({},{id:'two'}));
+  assert.equal(await control.command('pitch',{pitch_semitones:1,target:pressed}),'stale'); // The song changed.
+  receive(tv({},{id:'one',session:'s2'}),tv({},{id:'two'}));
+  assert.equal(await control.command('pitch',{pitch_semitones:1,target:pressed}),'stale'); // Another tab took over.
+  assert.deepEqual(sent,[]);
+});
+
+test('a remote pauses a display waiting for the next song, and sees when every song was skipped', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {control,receive,tv,sent}=remoteControl();
+  receive(tv({phase:'paused',entry_id:null,job_id:null}));
+  assert.equal(control.allSkipped,false);
+  receive(tv({phase:'waiting',entry_id:null,job_id:null,all_skipped:true}));
+  assert.equal(control.allSkipped,true);
+  // The button shows pause while the display means to play on, so it pauses.
+  assert.equal(control.toggleAction(),'pause');
+  void control.command(control.toggleAction()); await settled();
+  assert.deepEqual(sent[0],{path:'/v1/remote/displays/tv/commands',command_id:'c1',session:'s1',selection:1,revision:0,action:'pause'});
+  receive(tv({phase:'paused',playing:false,entry_id:null,job_id:null,all_skipped:true},{results:[{command_id:'c1',status:'applied'}]}));
+  assert.equal(control.toggleAction(),'play');
+  // A display whose media failed to load still means to play, but its button retries.
+  receive(tv({phase:'error',playing:true}));
+  assert.equal(control.state.playing,false); assert.equal(control.toggleAction(),'play');
+  receive(tv({intro_start:18}));
+  void control.command('skip_intro',{entry_id:'a'}); await settled();
+  assert.deepEqual(sent[1],{path:'/v1/remote/displays/tv/commands',command_id:'c2',session:'s1',selection:1,revision:0,action:'skip_intro',entry_id:'a'});
+  assert.equal(control.position(),18);
+  t.mock.timers.tick(3000);
+});
+
+test('changing a remote role reopens the room stream and delivers its extra events', () => {
+  const streams=[], got=[]; let role={};
+  class Stream extends EventTarget { close() { this.closed=true; } }
+  const events=new RoomEvents(()=>{},()=>{},url=>{ const stream=new Stream(); stream.url=url; streams.push(stream); return stream; },()=>0,
+    {query:()=>role,events:{remote_command:value=>got.push(value)}});
+  try {
+    events.connect('job'); events.connect('job'); assert.equal(streams.length,1);
+    assert.equal(streams[0].url,'/v1/room/events?job_id=job');
+    role={display_session:'tab'}; events.connect('job'); assert.equal(streams.length,2); assert.equal(streams[0].closed,true);
+    assert.equal(streams[1].url,'/v1/room/events?display_session=tab&job_id=job');
+    const data=JSON.stringify({id:1});
+    streams[0].dispatchEvent(new MessageEvent('remote_command',{data}));
+    streams[1].dispatchEvent(new MessageEvent('remote_command',{data}));
+    streams[1].dispatchEvent(new MessageEvent('room',{data:JSON.stringify({entries:[]})}));
+    assert.deepEqual(got,[{id:1}]);
+    role={display_session:'next'}; events.connect('job'); assert.equal(streams.length,3);
+  } finally { events.close(); }
+});

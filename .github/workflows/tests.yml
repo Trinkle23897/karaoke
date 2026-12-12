@@ -122,6 +122,8 @@ jobs:
         env:
           PYTHONPATH: karaoke
         run: python -m pytest -q karaoke/test_api.py karaoke/test_room.py karaoke/test_algorithms.py --junitxml=test-results/python.xml --basetemp="${{ runner.temp }}/karaoke-tests"
+      - name: Check playback across browser tabs
+        run: python -m pytest -q karaoke/test_playback_browser.py --junitxml=test-results/browser.xml
       - name: Save Python test results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

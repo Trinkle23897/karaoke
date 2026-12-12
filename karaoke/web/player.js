@@ -91,13 +91,22 @@ export function bindSeek(input, currentId, refresh, commit, aim = () => undefine
 function videoReady(video, signal, position) {
   return new Promise((resolve, reject) => {
     const events = ['loadedmetadata', 'loadeddata', 'canplay', 'seeked'];
-    let positioned = false;
+    let positioned = false, wake;
     const finish = error => {
       clearTimeout(timer);
+      clearTimeout(wake);
       events.forEach(name => video.removeEventListener(name, check));
       video.removeEventListener('error', failed);
       signal.removeEventListener('abort', aborted);
       error ? reject(error) : resolve();
+    };
+    // WebKit can wait for playback to finish a buffered seek on a paused
+    // video. Wake the muted decoder once, then keep waiting for the frame.
+    const wakeDecoder = () => {
+      if (!video.seeking || !video.paused || !video.muted || Math.abs(video.currentTime - position) > .04) return;
+      if (video.readyState < 3) { wake = null; return; } // Wait for canplay.
+      video.play().catch(() => {}); // The immediate pause can abort this play.
+      video.pause();
     };
     const check = () => {
       if (video.readyState >= 1 && !positioned) {
@@ -105,6 +114,7 @@ function videoReady(video, signal, position) {
         if (Math.abs(video.currentTime - position) > .04) video.currentTime = position;
       }
       if (video.readyState >= 2 && !video.seeking) finish();
+      else if (video.seeking && video.readyState >= 3) wake ??= setTimeout(wakeDecoder, 1000);
     };
     const failed = () => finish(new Error('视频加载失败，请重试'));
     const aborted = () => finish();

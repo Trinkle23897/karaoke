@@ -1825,20 +1825,38 @@ test('native video startup must resolve before scheduling any audio; stale start
   p.clear();
 });
 
-test('seeking waits for the requested frame and does not retarget a slow decoder', async () => {
+test('a slow seek wakes the muted decoder once and still waits for the requested frame', async t => {
   const p=setup(); await p.unlock(); await p.load(song);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const play=t.mock.method(p.video,'play');
   let position=0, seeks=0, finished=false;
   Object.defineProperty(p.video,'currentTime',{configurable:true,get:()=>position,
     set:value=>{position=value;seeks++;p.video.seeking=true;}});
   const loading=p.load(song,12).then(()=>{finished=true;});
   await settled();
+  p.video.readyState=1;
+  t.mock.timers.tick(2000);
+  p.video.readyState=4;
   for (let i=0;i<5;i++) p.video.dispatchEvent(new Event('canplay'));
+  assert.equal(play.mock.callCount(),0);
+  t.mock.timers.tick(2000);
+  p.video.dispatchEvent(new Event('canplay'));
+  t.mock.timers.tick(2000);
   await settled();
+  assert.equal(play.mock.callCount(),1); assert.equal(p.video.paused,true);
   assert.equal(seeks,1); assert.equal(finished,false); assert.equal(p.sources.length,0);
   p.video.seeking=false; p.video.dispatchEvent(new Event('seeked'));
   await loading; await p.apply({...state,position:12},clockOffset());
   assert.equal(seeks,1); assert.equal(p.sources.length,3);
-  p.clear();
+  assert.ok(p.sources.every(source=>source.started[1]===12));
+  p.stop();
+  const cancelled=p.load(song,4);
+  await settled(); p.clear();
+  const calls=play.mock.callCount();
+  t.mock.timers.tick(2000);
+  await cancelled;
+  assert.equal(play.mock.callCount(),calls);
+  assert.equal(p.sources.length,0);
 });
 
 test('video startup rejection or timeout freezes the room and exposes a retryable error', async t => {

@@ -156,12 +156,7 @@
 
 ## 验证
 
-```sh
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=karaoke .venv/bin/python -m pytest -q karaoke/test_api.py karaoke/test_room.py karaoke/test_algorithms.py
-node --test karaoke/test_player.mjs karaoke/test_pitch.mjs karaoke/test_search.mjs
-```
-
-覆盖预处理和播放顺序、重复点歌复用音轨、旧结束事件、等待加载、暂停／定位、混音保持时间、取消过期音轨加载、SSE 推送和断线清理。浏览器实测记录保留在原开发工作区的 `experiments/app-v001/`，未随源码上传。
+测试环境和运行命令见[贡献指南](../CONTRIBUTING.md#修改与验证)。跨标签页接管、试听和后台恢复等场景，以及浏览器声音授权的实测结果，见[播放与遥控验收](docs/design/app.md#播放与遥控验收)。
 
 ### 平板播放
 

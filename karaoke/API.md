@@ -108,7 +108,7 @@ HTTP 和 SSE 的房间快照共用 `stream`（服务实例标识）和 `sequence
 
 成功入队或重复提交返回 202。未注册或已离线返回 404，会话不符返回 409，已有 16 条未确认指令时返回 429。SSE 的 `remote_command {session, through}` 只通知最新序号。播放屏带 Cookie 向 `display/claim` 提交 `{session}`，按顺序取得各指令的 `order` 和 `remaining_ms`。指令自入队起 5 秒到期，重复领取不续期。播放屏在接受操作前扣除领取请求耗时。
 
-回执格式为 `{command_id, status}`。结果有 `applied`、`stale`、`expired`、`locked`、`unavailable`、`passed`、`failed` 和 `timeout`。`applied` 表示播放屏已接受操作。手机从点击起等 3 秒，未确认就撤去预览，不自动重发。已发送的指令仍可能在有效期内生效。详见[遥控设计](docs/design/remote-control.md)。
+回执格式为 `{command_id, status}`。结果有 `applied`、`stale`、`expired`、`locked`、`unavailable`、`passed`、`failed` 和 `timeout`。`applied` 表示播放屏已接受操作。手机从点击起等 3 秒，未确认就撤去预览，不自动重发。已发送的指令仍可能在有效期内生效。交互时序见[网页设计的遥控章节](docs/design/app.md#遥控)。
 
 ### 分段播放
 

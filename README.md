@@ -167,7 +167,7 @@ flowchart LR
 - [安装与模型准备](SETUP.md)：环境、固定版本的上游源码、权重位置、验证命令。
 - [网页使用说明](karaoke/APP.md)：点歌、播放、主唱音量和多设备播放。
 - [API](karaoke/API.md)：请求、任务状态、成品下载和环境变量。
-- [界面设计](karaoke/docs/design/app.md) · [遥控设计](karaoke/docs/design/remote-control.md) · [字幕设计](karaoke/docs/design/subtitles.md)。
+- [界面设计](karaoke/docs/design/app.md) · [字幕设计](karaoke/docs/design/subtitles.md)。
 - [切字验收](karaoke/docs/word-onset-metrics.md) · [主唱／伴唱验收](karaoke/docs/lead-backing-metrics.md) · [整体验收](karaoke/ACCEPTANCE.md)。
 - [自动质量检查](karaoke/docs/automatic-quality.md)：独立参考评分、疑点检查器的漏报／误报和故障注入验证。
 
@@ -196,13 +196,6 @@ karaoke/
 
 ## 验证
 
-[GitHub Actions](https://github.com/Trinkle23897/karaoke/actions/workflows/tests.yml) 在每次 push 和 PR 时运行 Ruff、ty、ESLint、全部 Python 与 JavaScript 行为测试，并检查空数据目录启动。测试报告保留 14 天，也可从 Actions 页面手动运行。开发工具安装与检查命令见[贡献指南](CONTRIBUTING.md#修改与验证)。
+按[贡献指南](CONTRIBUTING.md#修改与验证)在本机运行完整测试，包括浏览器播放和遥控。测试使用隔离房间和合成音频，无需歌曲库、模型权重或 API key。
 
-准备完整 Python 环境并按 [安装说明](SETUP.md) 拉取 SOFA 源码后：
-
-```sh
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=karaoke .venv/bin/python -m pytest -q karaoke/test_api.py karaoke/test_room.py karaoke/test_algorithms.py
-node --test karaoke/test_player.mjs karaoke/test_pitch.mjs karaoke/test_search.mjs
-```
-
-这些测试使用临时文件和合成音频，无需歌曲库、模型权重或 API key。中文发音测试会读取 SOFA 的音素字典，日文发音依赖 pyopenjtalk 字典。
+[GitHub Actions](https://github.com/Trinkle23897/karaoke/actions/workflows/tests.yml) 在每次 push 和 PR 时运行 Ruff、ty、ESLint、全部 Python 和 JavaScript 测试，并检查空数据启动。也可以手动运行，报告保留 14 天。

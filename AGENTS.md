@@ -13,7 +13,7 @@
 - `README.md`、`SETUP.md`、`karaoke/APP.md`、`karaoke/API.md`。
 - 字幕改动：`karaoke/docs/design/subtitles.md`、`karaoke/docs/word-onset-metrics.md`。
 - 分离改动：`karaoke/docs/lead-backing-metrics.md`、`karaoke/ACCEPTANCE.md`。
-- 网页改动：`karaoke/docs/design/app.md`；遥控改动另读 `karaoke/docs/design/remote-control.md`。
+- 网页改动：`karaoke/docs/design/app.md`。
 
 ## 音频约束
 
@@ -46,20 +46,7 @@
 
 ## 验证与交付
 
-安装开发依赖和 `npm ci` 后，先运行全仓检查：
-
-```sh
-.venv/bin/ruff check .
-.venv/bin/ty check --python .venv/bin/python
-npm run lint
-```
-
-再运行行为测试：
-
-```sh
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=karaoke .venv/bin/python -m pytest -q karaoke/test_api.py karaoke/test_room.py karaoke/test_algorithms.py
-node --test karaoke/test_player.mjs karaoke/test_pitch.mjs karaoke/test_search.mjs
-```
+按[贡献指南](CONTRIBUTING.md#修改与验证)安装开发依赖。先运行 Ruff、ty 和 ESLint，再运行全部 Python 和 JavaScript 行为测试，包括浏览器回归。
 
 - 每次 UI 改动交付前，必须单独进行美学设计检查：对照既有设计主张，检查视觉层级、布局比例与对齐、留白和分组、字体与控件一致性；用真实内容在用户实际宽度、桌面及手机尺寸查看整页和局部截图。记录判断依据与残留问题，先修复明显拥挤、失衡或不一致，再交付。功能测试通过不能替代美学检查；不得为简化画面擅自隐藏用户要求常驻的控件。
 - 优先扩展已有行为测试，覆盖实际 bug 和关键边界；不要写只复述实现或检查静态文本的测试。

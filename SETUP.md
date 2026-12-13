@@ -178,15 +178,10 @@ nohup .venv/bin/python -u -m karaoke.api </dev/null >>karaoke/service-data/serve
 
 ## 7. 测试与范围
 
-安装开发依赖、主环境 PyTorch 和 SOFA 源码后：
-
-```sh
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=karaoke .venv/bin/python -m pytest -q karaoke/test_api.py karaoke/test_room.py karaoke/test_algorithms.py
-node --test karaoke/test_player.mjs karaoke/test_pitch.mjs karaoke/test_search.mjs
-```
+准备好主环境 PyTorch 和 SOFA 源码后，按[贡献指南](CONTRIBUTING.md#修改与验证)安装开发依赖和测试浏览器，运行完整测试。
 
 这些行为测试不发起在线模型调用，不要求歌曲库或模型权重。真正验证下载、分离、对齐和渲染，仍需完成以上资源准备并提交一个真实视频链接。首次模型／字典下载耗时与后续单曲处理耗时应分别记录。
 
-仓库的 [Tests workflow](.github/workflows/tests.yml) 在 push、PR 和手动触发时并行运行四个独立任务：Python Ruff、Python ty、Python 行为测试，以及 JavaScript lint 与行为测试，命令见[贡献指南](CONTRIBUTING.md#修改与验证)。Python 使用 3.12，JavaScript 使用 Node.js 22。ty 安装 Python 依赖后直接检查；Python 行为测试在 Ubuntu 24.04 上使用 CPU 版 PyTorch／torchaudio 2.11.0、上述固定版本的 SOFA 字典及 Noto Serif CJK 字体，准备日文发音字典后检查空库启动及全部行为测试。两组 JUnit 测试报告、启动日志和测试子进程日志保留 14 天。CI 不需要配置密钥；真实歌曲的分离质量和逐字起音验收仍单独进行。
+[CI](.github/workflows/tests.yml) 使用 Python 3.12 和 Node.js 22，分别运行 Ruff、ty、Python 行为测试、JavaScript lint 与行为测试。Python 测试环境使用 Ubuntu 24.04、Google Chrome、CPU 版 PyTorch／torchaudio 2.11.0、上文指定的 SOFA 字典、日文发音字典和 Noto Serif CJK 字体。CI 还会检查空库启动。Python 和 JavaScript 各生成一份 JUnit 报告，连同启动日志和测试子进程日志保留 14 天。
 
 正式入口是 `python -m karaoke.api`。`benchmark_neural.py` 和 `experiments/cjk-onsets-v003/run.py` 也是正式处理链的一部分；其他研究工具所需的素材和可选模型见[源码导航](karaoke/README.md)。

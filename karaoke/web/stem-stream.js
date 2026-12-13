@@ -151,9 +151,9 @@ export class StemStream {
     }
   }
 
-  async prepare(position) {
+  async prepare(position, signal) {
     await this.loading;
-    if (this.signal.aborted) return;
+    if (signal.aborted || this.signal.aborted) return;
     this.around(position);
     return this.request(this.index(position)).loading;
   }

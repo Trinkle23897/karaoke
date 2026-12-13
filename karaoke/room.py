@@ -1,15 +1,17 @@
 """One persistent karaoke room, with a playlist independent of preparation jobs."""
 import asyncio
+import hashlib
 import json
 import time
-from collections import Counter
+from collections import Counter, deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlencode
 from uuid import uuid4
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .cache import can_restore_video, playback_state, valid_artifact
 from .job_schema import JobRequest, download_backoff, playback_version, thumbnail_url
@@ -35,7 +37,8 @@ class StemLevels(BaseModel):
 
 class RoomCommand(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    action: Literal['play', 'pause', 'seek', 'next', 'select', 'remove', 'finish', 'reorder', 'mix', 'levels', 'pitch', 'ready', 'buffering', 'retry', 'reprepare']
+    room_id: str | None = None
+    action: Literal['play', 'pause', 'seek', 'next', 'select', 'remove', 'finish', 'record_played', 'reorder', 'mix', 'levels', 'pitch', 'ready', 'buffering', 'retry', 'reprepare']
     entry_id: str | None = None
     position: float = Field(default=0, ge=0, allow_inf_nan=False)
     order: list[str] | None = None
@@ -46,8 +49,101 @@ class RoomCommand(BaseModel):
     pitch_semitones: int | None = Field(default=None, ge=-6, le=6, strict=True)
 
 
+REMOTE_ID = r'^[\w.:-]{1,80}$'
+# A display's own secret; its public ID is derived from it, so a remote that
+# can see the ID can neither report as that display nor take the ID over. The
+# key travels only in a registration body. The cookie identifies the browser,
+# while the session and registration number distinguish successive owners.
+REMOTE_KEY = r'^[\w-]{16,80}$'
+REMOTE_COOKIE = 'karaoke_display'
+COMMAND_ID = r'^[\w.-]{1,60}:[1-9][0-9]{0,15}$'
+
+
+def remote_id(key):
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
+class RemoteCommand(BaseModel):
+    """Absolute values only: delivering a command twice must not toggle twice."""
+    model_config = ConfigDict(extra='forbid')
+    command_id: str = Field(pattern=COMMAND_ID)
+    session: str = Field(pattern=REMOTE_ID)
+    selection: int = Field(ge=0, strict=True)
+    revision: int = Field(ge=0, strict=True)
+    action: Literal['play', 'pause', 'restart', 'next', 'remove', 'seek', 'skip_intro', 'lead', 'pitch']
+    entry_id: str | None = Field(default=None, max_length=80)
+    remove_id: str | None = Field(default=None, min_length=1, max_length=80)
+    position: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    level: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    pitch_semitones: int | None = Field(default=None, ge=-6, le=6, strict=True)
+    # The song was still preparing when skipped: skip it, do not record it as sung.
+    waiting: bool = False
+
+    @model_validator(mode='after')
+    def complete(self):
+        # Waiting to sing has no song: play keeps waiting, pause stops, and the
+        # lead level carries over. The display refuses each once a song arrives.
+        if self.entry_id is None and self.action not in ('play', 'pause', 'lead', 'remove'):
+            raise ValueError('entry_id is required')
+        value = dict(seek='position', lead='level', pitch='pitch_semitones', remove='remove_id').get(self.action)
+        if value and getattr(self, value) is None:
+            raise ValueError(f'{value} is required')
+        return self
+
+
+class RemoteResult(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    command_id: str = Field(pattern=COMMAND_ID)
+    status: Literal['applied', 'stale', 'expired', 'locked', 'unavailable', 'passed', 'failed', 'timeout']
+
+
+class LocalRevisions(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    transport: int = Field(ge=0, strict=True)
+    lead: int = Field(ge=0, strict=True)
+    pitch: int = Field(ge=0, strict=True)
+
+
+class RemoteState(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    session: str = Field(pattern=REMOTE_ID)
+    seq: int = Field(ge=0)
+    selection: int = Field(ge=0, strict=True)
+    revisions: LocalRevisions
+    # The display's intent, apart from whether its browser can make sound now.
+    playing: bool = False
+    phase: Literal['locked', 'idle', 'waiting', 'loading', 'playing', 'paused', 'error']
+    entry_id: str | None = Field(default=None, max_length=80)
+    job_id: str | None = Field(default=None, max_length=80)
+    entry_status: str | None = Field(default=None, max_length=32)
+    position: float = Field(ge=0, allow_inf_nan=False)
+    started_at: float | None = Field(default=None, allow_inf_nan=False)
+    lead: float = Field(ge=0, le=1, allow_inf_nan=False)
+    lead_restore: float = Field(ge=0, le=1, allow_inf_nan=False)
+    pitch: int = Field(ge=-6, le=6)
+    intro_start: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    all_skipped: bool = False
+    queue_pending: bool = False
+    results: list[RemoteResult] = Field(default=[], max_length=32)
+
+
+class RemoteRegister(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    key: str = Field(pattern=REMOTE_KEY)
+    instance: str = Field(pattern=REMOTE_ID)
+    generation: int = Field(gt=0, strict=True)
+    session: str = Field(pattern=REMOTE_ID)
+    name: str = Field(default='播放屏', min_length=1, max_length=40)
+
+
+class RemoteSession(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    session: str = Field(pattern=REMOTE_ID)
+
+
 class AddSong(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    room_id: str | None = None
     url: str | None = Field(default=None, max_length=2048)
     job_id: str | None = None
     title: str | None = Field(default=None, max_length=200)
@@ -69,8 +165,9 @@ class Updates:
             if queue.empty():
                 queue.put_nowait(True)
 
-    async def events(self, snapshot):
-        queue = asyncio.Queue(maxsize=1)
+    async def events(self, snapshot, queue=None):
+        # A caller's own queue lets it wake this one stream without a broadcast.
+        queue = asyncio.Queue(maxsize=1) if queue is None else queue
         self.subscribers.add(queue)
         try:
             while True:
@@ -114,9 +211,12 @@ class RoomFeed:
 
     def frame(self, previous, job_id=None):
         generation = self.room.updates.generation
+        if previous == generation:
+            return ()  # Woken for something else; this viewer already has the room.
         if generation != self.generation:
             data = self.room.snapshot()
             data.pop('server_time')
+            common = {key: data.pop(key) for key in ('stream', 'sequence')}
             changes, collections = {}, {}
             for key, value in data.items():
                 old = self.data.get(key)
@@ -141,7 +241,6 @@ class RoomFeed:
             self.data = data
             self.generation = generation
             self.personal = {}
-            common = dict(stream=self.stream, sequence=generation)
             self.full = None
             self.delta = ('event: room_patch\ndata: ' + self.encode(dict(common, base=self.base, changes=changes, collections=collections))[:-1]).encode()
         if job_id not in self.personal:
@@ -159,21 +258,218 @@ class RoomFeed:
         return (body, f',"server_time":{time.time()},"playback_entry":{self.personal[job_id]}}}\n\n'.encode())
 
 
+@dataclass
+class RemoteDisplay:
+    session: str
+    name: str
+    ident: str = ''
+    token: str = ''
+    streams: set = field(default_factory=set)
+    mailbox: list = field(default_factory=list)
+    submitted: dict = field(default_factory=dict)
+    through: int = 0
+    seq: int = -1
+    state: dict | None = None
+    results: deque = field(default_factory=lambda: deque(maxlen=16))
+    timer: Any = None
+    expiry: Any = None
+
+
+class RemoteHub:
+    """Relay commands to a display that opted in; the display owns its playback.
+
+    Everything is in memory and nothing here advances a clock or a room
+    revision. Losing it costs the remotes their view, never the performance.
+    """
+    EXPIRES, GRACE, LIMIT = 5, 3, 16
+
+    def __init__(self, instance):
+        self.instance = instance
+        # Keep the highest registration per screen until this instance exits.
+        # A delayed registration can arrive after the screen has left.
+        self.generations = {}
+        self.encoded = None
+        self.displays, self.tokens, self.watchers, self.version = {}, {}, set(), 0
+
+    @staticmethod
+    def wake(queues):
+        for queue in tuple(queues):
+            if queue.empty():
+                queue.put_nowait(True)
+
+    def changed(self):
+        self.encoded = None
+        self.version += 1
+        self.wake(self.watchers)
+
+    def register(self, key, session, name, generation, instance):
+        if self.instance != instance:
+            raise HTTPException(409, '服务已重启，请重新连接')
+        display_id = remote_id(key)
+        display = self.displays.get(display_id)
+        latest = self.generations.get(display_id, 0)
+        if display and display.session == session and generation == latest:
+            if display.state and name != display.name:
+                self.changed()
+            display.name = name
+        else:
+            if generation <= latest or (display and display.session == session):
+                raise HTTPException(409, '播放屏注册已过期')
+            if display:
+                self.forget(display)
+            self.generations[display_id] = generation
+            # A late Set-Cookie from this browser cannot overwrite a newer grant.
+            token = hashlib.sha256(b'karaoke-display\0' + key.encode()).hexdigest()
+            display = self.displays[display_id] = self.tokens[token] = RemoteDisplay(session, name, display_id, token)
+        if not display.streams:
+            self.offline(display)  # A registration that never connects does not linger.
+        return display.token
+
+    def connect(self, token, session, queue):
+        """The registered display for this cookie and session, or None to register again."""
+        display = self.tokens.get(token or '')
+        if display is None or display.session != session:
+            return None
+        if display.timer:
+            display.timer.cancel()
+            display.timer = None
+        display.streams.add(queue)
+        return display
+
+    def forget(self, display):
+        if self.displays.get(display.ident) is not display:
+            return
+        if display.timer:
+            display.timer.cancel()
+        if display.expiry:
+            display.expiry.cancel()
+        self.tokens.pop(display.token, None)
+        del self.displays[display.ident]
+        if display.state:
+            self.changed()
+        self.wake(display.streams)
+
+    def offline(self, display):
+        # Changing songs reopens the event stream, which is not going offline.
+        # Each reconnection or new countdown cancels the last, so only one runs.
+        if display.timer:
+            display.timer.cancel()
+        display.timer = asyncio.get_running_loop().call_later(self.GRACE, self.forget, display)
+
+    def disconnect(self, display, queue):
+        display.streams.discard(queue)
+        if not display.streams and self.displays.get(display.ident) is display:
+            self.offline(display)
+
+    def leave(self, token, session):
+        """Turning remote control off withdraws at once, with every pending command."""
+        display = self.tokens.get(token or '')
+        if display and display.session == session:
+            self.forget(display)
+
+    def find(self, display_id, session):
+        display = self.displays.get(display_id)
+        if display is None:
+            raise HTTPException(404, '播放屏已断开')
+        if display.session != session:
+            raise HTTPException(409, '播放屏已换到另一个标签页')
+        return display
+
+    def owner(self, token, session):
+        display = self.tokens.get(token or '')
+        if display is None:
+            raise HTTPException(404, '播放屏已断开')
+        return self.find(display.ident, session)
+
+    def expire(self, display):
+        if display.expiry:
+            display.expiry.cancel()
+            display.expiry = None
+        now = time.monotonic()
+        while display.mailbox:
+            item = display.mailbox[0]
+            delay = item['deadline'] - now
+            if delay > 0:
+                display.expiry = asyncio.get_running_loop().call_later(delay, self.expire, display)
+                break
+            display.mailbox.pop(0)
+            # If it was claimed, a lost reply doesn't tell us whether it ran.
+            if not item['claimed']:
+                display.results.append(dict(command_id=item['body']['command_id'], status='expired'))
+                self.changed()
+
+    def command(self, display_id, command):
+        display = self.find(display_id, command.session)
+        sender, sequence = command.command_id.split(':')
+        if int(sequence) <= display.submitted.get(sender, 0):
+            return
+        self.expire(display)
+        if len(display.mailbox) >= self.LIMIT:
+            raise HTTPException(429, '操作太快，请稍后再试')
+        display.submitted[sender] = int(sequence)
+        display.through += 1
+        display.mailbox.append(dict(body=command.model_dump(exclude_none=True), order=display.through,
+                                    deadline=time.monotonic()+self.EXPIRES, claimed=False))
+        if not display.expiry:
+            self.expire(display)
+        self.wake(display.streams)
+
+    def claim(self, token, session):
+        display = self.owner(token, session)
+        self.expire(display)
+        commands = []
+        for item in display.mailbox:
+            remaining = int(1000 * (item['deadline'] - time.monotonic()))
+            if remaining > 0:
+                item['claimed'] = True
+                commands.append(dict(item['body'], order=item['order'], remaining_ms=remaining))
+        return commands
+
+    def report(self, token, state):
+        display = self.owner(token, state.session)
+        if state.seq <= display.seq:
+            raise HTTPException(409, '播放状态已过期')
+        data = state.model_dump(exclude={'session', 'seq', 'results'})
+        known = {result['command_id'] for result in display.results}
+        results = {result.command_id: result.model_dump() for result in state.results if result.command_id not in known}
+        display.seq = state.seq
+        if results:
+            display.mailbox = [item for item in display.mailbox if item['body']['command_id'] not in results]
+            self.expire(display)
+            display.results.extend(results.values())
+        if display.state != data or results:
+            display.state = data
+            self.changed()
+
+    def snapshot(self):
+        if self.encoded is None:
+            displays = [dict(id=d.ident, name=d.name, session=d.session, state=d.state, results=list(d.results))
+                        for d in self.displays.values() if d.state]
+            self.encoded = f'event: remote\ndata: {RoomFeed.encode(dict(displays=displays))}\n\n'.encode()
+        return self.encoded
+
+
 class Room:
     def __init__(self, store, worker, version, updates):
         self.store, self.worker, self.version, self.updates = store, worker, version, updates
         self.playing_connections = Counter()
         self.feed = RoomFeed(self)
+        self.remote = RemoteHub(self.feed.stream)
         with store.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS room (id INTEGER PRIMARY KEY, state TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS removed_songs (id TEXT PRIMARY KEY, job_id TEXT NOT NULL) WITHOUT ROWID')
             initial = dict(entries=[], history=[], current_id=None, playing=False, position=0,
                            started_at=None, mix='karaoke', revision=0)
             db.execute('INSERT OR IGNORE INTO room VALUES (1, ?)', (json.dumps(initial),))
+            # A service restart replaces the event stream, not the playlist.
+            db.execute("""UPDATE room SET state=json_set(state, '$.room_id', ?)
+                          WHERE id=1 AND json_extract(state, '$.room_id') IS NULL""", (str(uuid4()),))
 
-    def read(self):
+    def read(self, expected_id=None):
         with self.store.connect() as db:
             state = json.loads(db.execute('SELECT state FROM room WHERE id=1').fetchone()[0])
+        if expected_id is not None and expected_id != state['room_id']:
+            raise HTTPException(409, '歌单已更换，请重新操作')
         state.setdefault('levels', PRESETS.get(state['mix'], PRESETS['karaoke']).copy())
         state.setdefault('pitch_semitones', 0)
         state.setdefault('history', [])
@@ -228,6 +524,22 @@ class Room:
             finished_at=time.time()))
         return True
 
+    def record_played(self, entry_id, started_at):
+        """Consume the original removal once. A late report has no authority over the queue."""
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT job_id FROM removed_songs WHERE id=?', (entry_id,)).fetchone()
+            if not row:
+                return
+            state = json.loads(db.execute('SELECT state FROM room WHERE id=1').fetchone()[0])
+            if any(e['id'] == entry_id for e in state['entries']) or any(e['id'] == entry_id for e in state.setdefault('history', [])):
+                return
+            self.remember_song(state, dict(id=entry_id, job_id=row[0], played_at=min(time.time(), started_at)))
+            state['revision'] += 1
+            db.execute('DELETE FROM removed_songs WHERE id=?', (entry_id,))
+            db.execute('UPDATE room SET state=? WHERE id=1', (json.dumps(state),))
+        self.updates.publish()
+
     def describe(self, entry, job=None, *, catalog=None):
         if job is None:
             job = self.store.read(entry['job_id'])
@@ -268,14 +580,14 @@ class Room:
         by_id = {job['id']: job for job in jobs}
         featured = self.featured()
         catalog = {song['url']: song for song in reversed(featured)}
-        return {**state, 'entries': [self.describe(e, by_id.get(e['job_id']), catalog=catalog)
-                                   for e in state['entries']],
+        return {**state, 'stream': self.feed.stream, 'sequence': self.updates.generation,
+                'entries': [self.describe(e, by_id.get(e['job_id']), catalog=catalog) for e in state['entries']],
                 'playing_entry_ids': [e['id'] for e in state['entries'] if self.playing_connections[e['id']]],
-                'server_time': time.time(), 'preparation_job': self.worker.current,
+                'server_time': time.time(), 'playback_protocol': 1, 'preparation_job': self.worker.current,
                 'preparation_jobs': list(self.worker.processes),
                 'storage': self.store.cache.snapshot(), 'library': self.library(jobs=jobs, featured=featured)}
 
-    async def events(self, job_id=None, playing_entry_id=None):
+    async def events(self, job_id=None, playing_entry_id=None, *, display=None, watch=False):
         # A second device may finish/remove the shared queue entry while this
         # browser is still singing. Keep its media until the connection closes.
         leased = job_id if job_id and self.store.read(job_id) else None
@@ -288,20 +600,49 @@ class Room:
             if self.playing_connections[playing] == 1:
                 self.updates.publish()
 
-        previous = None
+        previous, watched, sent = None, None, 0
+        queue = asyncio.Queue(maxsize=1)
+        # display is (cookie token, session). The page learns whether the
+        # server knows it: ready to report, or asked to prove its key first,
+        # and asked again if another registration replaces it later.
+        registered = self.remote.connect(*display, queue) if display else None
+        announce = bool(display)
+        if watch:
+            self.remote.watchers.add(queue)
 
         def snapshot():
-            nonlocal previous
+            nonlocal previous, watched, sent, announce, registered
             frame = self.feed.frame(previous, leased)
             previous = self.feed.generation
-            return frame
+            yield from frame
+            if registered and self.remote.displays.get(registered.ident) is not registered:
+                # Replaced or withdrawn while connected: ask once, as for an
+                # unknown session. The page registers only if it still plays.
+                registered.streams.discard(queue)
+                registered, announce = None, True
+            if announce:
+                announce = False
+                if registered:
+                    yield f'event: remote_ready\ndata: {RoomFeed.encode(dict(id=registered.ident))}\n\n'.encode()
+                else:
+                    yield b'event: remote_register\ndata: {}\n\n'
+            if registered and registered.mailbox and sent < registered.through:
+                sent = registered.through
+                signal = RoomFeed.encode(dict(session=registered.session, through=sent))
+                yield f'event: remote_command\ndata: {signal}\n\n'.encode()
+            if watch and watched != self.remote.version:
+                watched = self.remote.version
+                yield self.remote.snapshot()
 
-        stream = self.updates.events(snapshot)
+        stream = self.updates.events(snapshot, queue)
         try:
             async for event in stream:
                 yield event
         finally:
             await stream.aclose()
+            self.remote.watchers.discard(queue)
+            if registered:
+                self.remote.disconnect(registered, queue)
             if leased:
                 self.store.cache.release(leased)
             if playing:
@@ -359,7 +700,7 @@ class Room:
     def add(self, request):
         if bool(request.url) == bool(request.job_id):
             raise HTTPException(422, '请提供视频链接或已准备好的歌曲')
-        state = self.read()
+        state = self.read(request.room_id)
         if request.if_absent:
             if request.job_id:
                 requested = self.store.read(request.job_id)
@@ -407,20 +748,20 @@ class Room:
         return self.snapshot()
 
     def command(self, command):
-        state = self.read()
+        state = self.read(command.room_id)
         if command.revision is not None and command.revision != state['revision']:
             raise HTTPException(409, '歌单刚刚更新了，请再试一次')
         current = next((e for e in state['entries'] if e['id'] == state['current_id']), None)
         entry = next((e for e in state['entries'] if e['id'] == command.entry_id), None)
         action = command.action
-        if entry is None and (action == 'finish' or action == 'remove' and command.entry_id):
-            if command.playback_started_at is not None:
-                with self.store.connect() as db:
-                    row = db.execute('SELECT job_id FROM removed_songs WHERE id=?', (command.entry_id,)).fetchone()
-                if row:
-                    self.save(state, removed=dict(id=command.entry_id, job_id=row[0],
-                                                  played_at=min(time.time(), command.playback_started_at)))
+        if action == 'record_played' or (entry is None and action in ('finish', 'remove') and command.entry_id):
+            if command.entry_id and command.playback_started_at is not None and command.playback_started_at > 0:
+                self.record_played(command.entry_id, command.playback_started_at)
+            elif action == 'record_played':
+                raise HTTPException(422, '补记已唱需要待唱编号和开唱时间')
             return self.snapshot()
+        if action == 'finish' and entry is None:
+            raise HTTPException(422, '切歌需要待唱编号')
         if action == 'finish' and self.describe(entry)['status'] != 'completed':
             return self.snapshot()  # Skipping an unprepared song must not delete it.
         if action in ('pause', 'seek', 'ready', 'buffering', 'next') and command.entry_id != state['current_id']:

@@ -139,6 +139,7 @@ flowchart LR
 
 1. 在 iPad、手机或电脑上打开点歌台，选歌并进入全屏。同一 Wi-Fi 下直接用电脑的局域网 IP 地址就能播放和升降调，无需域名或 HTTPS 证书。
 2. 用 HDMI 输出，或把整个屏幕镜像到电视，并确认网页声音也从电视输出。本项目的音轨与视频分开播放，仅投送视频文件可能没有伴奏。iPad 可参考 Apple 的[屏幕镜像](https://support.apple.com/zh-cn/102661)与[有线转接器说明](https://support.apple.com/zh-cn/108399)。
+   想用手机遥控，在接电视的设备上打开「正在播放」里的「遥控」，点一次播放启用声音。手机打开同一网址的 `/?remote=1`，按四位编号选择播放屏。能访问点歌台的人都能控制已开启遥控的屏幕。详见[手机遥控](karaoke/APP.md#用手机或平板遥控)。
 3. 将电视的声音送入混音设备的伴奏输入，麦克风或其无线接收器接入对应的麦克风输入，再由音响同时播放伴奏和你的歌声。
 4. 用音响／混音器调节自己的麦克风音量；网页里的「主唱」音量调节的是歌曲原唱，实时升降调也只处理歌曲音轨。当前网页不接收或处理你的麦克风声音。
 
@@ -150,7 +151,7 @@ flowchart LR
 
 - 给 B 站、网易云等平台增加点歌入口，或加入本地音视频导入。
 - 导入自己的歌单，加收藏、练歌记录，按自己的习惯整理曲库。
-- 做适合家里电视的大屏界面，或把手机做成专用遥控器。
+- 做适合家里电视的大屏界面。
 - 换主题、字体和字幕样式，增加其他语言的注音，尝试不同的分离或对齐模型。
 
 这些只是改造思路，欢迎按自己的需求继续发挥。也可以直接让编程助手帮忙，例如：
@@ -195,13 +196,6 @@ karaoke/
 
 ## 验证
 
-[GitHub Actions](https://github.com/Trinkle23897/karaoke/actions/workflows/tests.yml) 在每次 push 和 PR 时运行 Ruff、ty、ESLint、全部 Python 与 JavaScript 行为测试，并检查空数据目录启动。测试报告保留 14 天，也可从 Actions 页面手动运行。开发工具安装与检查命令见[贡献指南](CONTRIBUTING.md#修改与验证)。
+按[贡献指南](CONTRIBUTING.md#修改与验证)在本机运行完整测试，包括浏览器播放和遥控。测试使用隔离房间和合成音频，无需歌曲库、模型权重或 API key。
 
-准备完整 Python 环境并按 [安装说明](SETUP.md) 拉取 SOFA 源码后：
-
-```sh
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=karaoke .venv/bin/python -m pytest -q karaoke/test_api.py karaoke/test_room.py karaoke/test_algorithms.py
-node --test karaoke/test_player.mjs karaoke/test_pitch.mjs karaoke/test_search.mjs
-```
-
-这些测试使用临时文件和合成音频，无需歌曲库、模型权重或 API key。中文发音测试会读取 SOFA 的音素字典，日文发音依赖 pyopenjtalk 字典。
+[GitHub Actions](https://github.com/Trinkle23897/karaoke/actions/workflows/tests.yml) 在每次 push 和 PR 时运行 Ruff、ty、ESLint、全部 Python 和 JavaScript 测试，并检查空数据启动。也可以手动运行，报告保留 14 天。

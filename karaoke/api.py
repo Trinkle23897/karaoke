@@ -22,9 +22,9 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import Cookie, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -50,7 +50,20 @@ from .job_schema import (
 )
 from .job_schema import retry_fields as source_retry_fields
 from .lyric_availability import LyricAvailability
-from .room import AddSong, Room, RoomCommand, Updates, artifact_url
+from .room import (
+    REMOTE_COOKIE,
+    REMOTE_ID,
+    AddSong,
+    RemoteCommand,
+    RemoteRegister,
+    RemoteSession,
+    RemoteState,
+    Room,
+    RoomCommand,
+    Updates,
+    artifact_url,
+    remote_id,
+)
 from .video_search import SearchCursorExpired, VideoSearch
 
 ROOT = Path(__file__).resolve().parent
@@ -943,19 +956,53 @@ def create_app(data_dir=None, *, worker_command=None, version=None, cache_limit_
         state = room.command(payload)
         remaining = {e['id'] for e in state['entries']}
         removed = [e for e in previous['entries'] if e['id'] not in remaining]
-        if payload.action in ('remove', 'finish', 'next', 'select', 'retry', 'reprepare', 'reorder'):
+        if payload.action in ('remove', 'finish', 'record_played', 'next', 'select', 'retry', 'reprepare', 'reorder'):
             logging.getLogger('uvicorn.error').info('Queue command action=%s entry=%s revision=%s removed=%s',
                 payload.action, payload.entry_id, state['revision'], json.dumps(removed))
-        retired = before - {e['job_id'] for e in state['entries']}
+        retired = before - {e['job_id'] for e in state['entries']} if payload.action != 'record_played' else set()
         for job_id in retired:
             # Finish cleanup even if the deleting browser disconnects.
             await asyncio.shield(worker.cancel_unneeded(job_id))
         return room.snapshot() if retired else state
 
     @app.get('/v1/room/events')
-    async def room_events(job_id: str | None = None, playing_entry_id: str | None = None):
-        return StreamingResponse(room.events(job_id, playing_entry_id), media_type='text/event-stream',
-            headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
+    async def room_events(job_id: str | None = None, playing_entry_id: str | None = None,
+                          display_session: str | None = Query(default=None, pattern=REMOTE_ID),
+                          watch: bool = False, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
+        if watch and display_session:
+            raise HTTPException(422, '播放屏不能同时是遥控')
+        display = (token, display_session) if display_session else None
+        return StreamingResponse(room.events(job_id, playing_entry_id, display=display, watch=watch),
+            media_type='text/event-stream', headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
+
+    # A display proves its key once, in a body, and then uses a session cookie;
+    # remotes only ever see the ID derived from the key.
+    @app.post('/v1/remote/display/register')
+    async def remote_register(payload: RemoteRegister, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
+        cookie = room.remote.register(**payload.model_dump())
+        response = JSONResponse(dict(id=remote_id(payload.key)))
+        if token != cookie:
+            response.set_cookie(REMOTE_COOKIE, cookie, path='/v1/', httponly=True, samesite='strict')
+        return response
+
+    @app.post('/v1/remote/display/claim')
+    async def remote_claim(payload: RemoteSession, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
+        return room.remote.claim(token, payload.session)
+
+    @app.post('/v1/remote/display/state')
+    async def remote_state(payload: RemoteState, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
+        room.remote.report(token, payload)
+        return dict(seq=payload.seq)
+
+    @app.post('/v1/remote/display/leave')
+    async def remote_leave(payload: RemoteSession, token: str | None = Cookie(default=None, alias=REMOTE_COOKIE)):
+        room.remote.leave(token, payload.session)
+        return dict(left=True)
+
+    @app.post('/v1/remote/displays/{display_id}/commands', status_code=202)
+    async def remote_command(display_id: str, payload: RemoteCommand):
+        room.remote.command(display_id, payload)
+        return dict(command_id=payload.command_id)
 
     @app.post('/v1/room/events', status_code=204)
     async def notify_room_events():

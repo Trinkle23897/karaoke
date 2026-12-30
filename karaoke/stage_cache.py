@@ -4,12 +4,45 @@ import json
 import shutil
 import time
 from contextlib import contextmanager
+from functools import cache, wraps
 from pathlib import Path
 
 
 def digest(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+# Only stage_host.py sets this. Everywhere else a call loads and hashes afresh.
+resident: bool = False
+kept: dict[str, tuple] = {}
+
+
+def keep_in_host(load):
+    """Let consecutive stages in one stage_host.py process share the latest result."""
+    @wraps(load)
+    def call(*request):
+        if not resident:
+            return load(*request)
+        if load.__name__ not in kept or kept[load.__name__][0] != request:
+            kept.pop(load.__name__, None)  # Free the previous model before reading another.
+            kept[load.__name__] = request, load(*request)
+        return kept[load.__name__][1]
+    return call
+
+
+def file_digest(path):
+    """Hash a file; a stage host reads unchanged gigabytes of model weights only once."""
+    path = Path(path)
+    if not resident or path.suffix not in ('.pt', '.ckpt'):
+        return digest(path)
+    stat = path.stat()
+    return _weights_digest(path, stat.st_size, stat.st_mtime_ns)
+
+
+@cache
+def _weights_digest(path, size, modified):
+    return digest(path)
 
 
 class StageCache:

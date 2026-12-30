@@ -23,6 +23,7 @@ from whisper.timing import dtw_cpu
 
 from local_asr import alignment_language
 from lyric_progress import map_words
+from stage_cache import file_digest, keep_in_host
 from stage_progress import progress_items, report_progress
 from subtitles import lyric_cues, normalized, presentation_cues, write_captions
 
@@ -32,8 +33,7 @@ SCRIPT_BOUNDARY = regex.compile(
 
 
 def sha(path):
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+    return file_digest(path)
 
 
 def json_number(value):
@@ -1303,11 +1303,22 @@ def refine_chinese_onsets(cues, raw_blocks, audio, language):
     return changes
 
 
+@keep_in_host
+def read_aligner(name):
+    """Read weights into main memory, where they can wait without occupying the GPU."""
+    return stable_whisper.load_model(name, device='cpu',
+        download_root=str(Path(__file__).resolve().parent/'models/alignment/whisper'))
+
+
+def preload(name):
+    read_aligner(name)
+    sha(Path(__file__).resolve().parent/f'models/alignment/whisper/{name}.pt')
+
+
 def load_aligner(name, device):
     if device == 'mps':
         whisper_timing.dtw = lambda x: dtw_cpu(x.detach().cpu().double().numpy())  # ty: ignore[invalid-assignment] # Replace the third-party DTW function for MPS support.
-    model = stable_whisper.load_model(name, device='cpu',
-        download_root=str(Path(__file__).resolve().parent/'models/alignment/whisper'))
+    model = read_aligner(name)
     # Sparse attention-head indices must stay on the host, including on MPS.
     heads = model._buffers.pop('alignment_heads')
     model.to(device)

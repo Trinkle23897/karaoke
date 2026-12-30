@@ -420,6 +420,13 @@ MP3 试听使用 LAME 命令行写入完整的尾部填充信息，避免某些�
 `benchmark_neural.py --inputs` 也支持多条输入共用一次模型加载。ASR 和对齐仍走各自流程，
 不能把分离的 batch 设置称为整条流水线批处理；吞吐提升须在目标 GPU 上实测。
 
+设置 `KARAOKE_RESIDENT_MODELS=1` 后，每首歌启动两个常驻模型进程（分离环境、对齐环境各一个），
+在下载期间预先导入依赖并读取权重，供这首歌的分离、逐词、音素、重复段、上下文和时间校验阶段依次使用，
+见 [stage_host.py](stage_host.py)。各阶段的命令、日志、检查点、超时和退出状态不变；进程被占用或已退出时，
+该阶段照旧用独立进程运行。对齐模型在内存中等待，轮到所属阶段才移入显存，阶段结束即移出。
+歌曲完成、失败或取消时两个进程随任务结束，不跨歌曲占用显存；同时准备多首歌时，每首各占一份内存。
+英文音素对齐和语言识别仍使用独立进程。
+
 ### 本地 Whisper 批处理
 
 `KARAOKE_ASR_BACKEND=local` 使用本地 faster-whisper / CTranslate2 的 Whisper large-v3，
@@ -458,6 +465,7 @@ ASR 固定宽度断行若留下孤立的单字或单词，会在同一短句内�
 | `KARAOKE_DEVICE` | 默认 `auto`：CUDA → MPS → CPU；也可显式指定 |
 | `KARAOKE_SEPARATOR_PYTHON` | 分离环境的 Python；未设置时使用启动流水线的当前 Python，不自动查找相邻项目的环境 |
 | `KARAOKE_SEPARATION_BATCH_SIZE` | 分离窗口批量大小，默认 `1`；按显存实测选择 |
+| `KARAOKE_RESIDENT_MODELS` | `1` 让同一首歌的各阶段共用已加载的模型；默认关闭，每个阶段使用独立进程 |
 | `KARAOKE_REQUIRE_CACHED_SOURCE` | `1` 时只接受同源且哈希完整的媒体缓存，不重新下载媒体 |
 | `KARAOKE_MAX_DURATION_SECONDS` | 默认 `900` |
 | `KARAOKE_COOKIES_FILE` | 可选的 yt-dlp cookies 文件路径；未指定时读取数据目录的 `private/youtube-cookies.txt`。每次下载检查文件，存在则使用，缺失则默认下载；登录失败不会自动退回匿名重试。导出浏览器 cookies 需用户授权，服务本身不读取浏览器；私有目录权限 0700、文件 0600，不提交或上传 |

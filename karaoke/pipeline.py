@@ -7,19 +7,17 @@ import logging
 import math
 import os
 import re
-import selectors
 import shutil
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime
 from functools import lru_cache
-from io import BufferedReader
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent
 # The research stages predate the package API and use sibling imports.
@@ -46,6 +44,7 @@ from .song_sources import (
     video_song_info,
 )
 from .stage_cache import StageCache
+from .stage_host import CONTEXT_STAGE, StageHost, run_stage
 from .stage_progress import parse_progress
 from .subtitle_config import font_files, load_styles
 
@@ -281,6 +280,41 @@ class Pipeline:
         self.video = self.source
         self.vocals = self.output/'music-separation/song/vocals.wav'
         self.checkpoints = StageCache(self.output)
+        self.hosts: dict[str, StageHost] = {}
+
+    @contextmanager
+    def resident_models(self):
+        """Load models while the song downloads, and keep them until it is finished."""
+        model, batch_size = 'vocals_mel_band_roformer', int(os.getenv('KARAOKE_SEPARATION_BATCH_SIZE', '1'))
+        try:
+            self.hosts['separation'] = StageHost(self.separator_python)
+            self.hosts['separation'].preload('benchmark_neural.py', 'load_separator', model+'.ckpt',
+                str(ROOT/f'models/pretrained/{model}.yaml'), self.device, batch_size)
+            self.hosts['alignment'] = StageHost(sys.executable)
+            self.hosts['alignment'].preload('align_lyrics_whisper.py', 'preload', 'large-v3-turbo')
+            yield
+        finally:
+            for host in self.hosts.values():
+                host.close()
+            self.hosts.clear()
+
+    def preload_language(self, text):
+        """The lyric language selects the singing model, usually long before the vocals are separated."""
+        host = self.hosts.get('alignment')
+        if host is None or text.exception() is not None:
+            return
+        language = (text.result() or {}).get('language')
+        if language in ('Chinese', 'Japanese'):
+            host.preload('align_lyric_phonemes.py', 'read_singing_model', language)
+            for script in ('align_repeated_lyrics.py', CONTEXT_STAGE):
+                host.preload(script)
+        host.preload('timing_validation.py')
+
+    def resolve_device(self):
+        if self.device == 'auto':
+            import torch
+            self.device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
+        return self.device
 
     def stage_spec(self, name, command):
         """Explicit inputs/outputs prevent a downstream fix from discarding upstream work."""
@@ -318,7 +352,7 @@ class Pipeline:
                               ['context'], alignment_code['align_context']),
             'validate_timing': (['music-separation/song/vocals.wav', 'source-44100.wav', 'timing-input.json', 'lyrics.json'],
                                 ['timing-checked'], [ROOT/p for p in common+phonemes+
-                                ['timing_validation.py', 'anchors_from_asr.py', 'cjk_recovery.py', 'align_english_sofa.py',
+                                ['timing_validation.py', 'stage_cache.py', 'anchors_from_asr.py', 'cjk_recovery.py', 'align_english_sofa.py',
                                  'align_english_onsets.py',
                                  'experiments/cjk-onsets-v003/protocol.json']]),
         }
@@ -538,41 +572,26 @@ class Pipeline:
         started = time.perf_counter()
         succeeded = False
         try:
-            with (self.output/f'{name}.log').open('wb') as log, selectors.DefaultSelector() as selector:
-                with subprocess.Popen([str(a) for a in command], cwd=ROOT.parent,
-                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                        env={**os.environ, 'PYTHONUNBUFFERED': '1'}) as result:
-                    assert result.stdout is not None
-                    stdout = cast(BufferedReader, result.stdout)
-                    selector.register(stdout, selectors.EVENT_READ)
-                    pending = b''
-                    try:
-                        while True:
-                            remaining = timeout-(time.perf_counter()-started)
-                            if remaining <= 0:
-                                raise subprocess.TimeoutExpired(command, timeout)
-                            if not selector.select(remaining):
-                                raise subprocess.TimeoutExpired(command, timeout)
-                            block = stdout.read1(65536)
-                            log.write(block)
-                            log.flush()
-                            lines = (pending+block).split(b'\n')
-                            pending = lines.pop() if block else b''
-                            for line in lines:
-                                if name == 'download' and line == b'KARAOKE_SOURCE_READY':
-                                    self.source_metadata_ready()
-                                value = parse_progress(line.decode(errors='replace'))
-                                if value is not None:
-                                    with self.lock:
-                                        self.stage_progress[name] = value
-                                        self.publish_progress()
-                            if not block:
-                                break
-                        result.wait(timeout=max(.001, timeout-(time.perf_counter()-started)))
-                    except BaseException:
-                        result.kill()
-                        raise
-            if result.returncode:
+            with (self.output/f'{name}.log').open('wb') as log:
+                pending = b''
+                def receive(block):
+                    nonlocal pending
+                    log.write(block)
+                    log.flush()
+                    *lines, pending = (pending+block).split(b'\n')
+                    for line in lines:
+                        read_line(line)
+                def read_line(line):
+                    if name == 'download' and line == b'KARAOKE_SOURCE_READY':
+                        self.source_metadata_ready()
+                    value = parse_progress(line.decode(errors='replace'))
+                    if value is not None:
+                        with self.lock:
+                            self.stage_progress[name] = value
+                            self.publish_progress()
+                returncode = run_stage(self.hosts, command, timeout, receive)
+                read_line(pending)
+            if returncode:
                 with (self.output/f'{name}.log').open('rb') as log:
                     log.seek(0, 2)
                     log.seek(max(0, log.tell()-16384))
@@ -1264,12 +1283,14 @@ class Pipeline:
             artifacts.update(instrumental_preview='stems/instrumental.mp3',
                 backing_vocals_preview='stems/backing-vocals.mp3', lead_vocals_preview='stems/lead.mp3')
         with ThreadPoolExecutor(max_workers=4) as pool:
+            device = pool.submit(self.resolve_device)
             text, text_duration = None, None
             def start_text(metadata, duration):
                 nonlocal text, text_duration
                 if text is None and not self.strict_audio:
                     text_duration = duration
                     text = pool.submit(self.prepare_text, metadata, duration)
+                    text.add_done_callback(self.preload_language)
             self.metadata_ready = start_text if not self.strict_audio else None
             self.audio_first = not self.audio_only
             metadata, source_duration = self.download()
@@ -1282,9 +1303,7 @@ class Pipeline:
                                   seconds=min(30, source_duration*.1))
                 return result
             video = pool.submit(complete_video) if not self.audio_only else None
-            if self.device == 'auto':
-                import torch
-                self.device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
+            device.result()
             audio = self.output/'source-44100.wav'
             self.run('decode_audio', ['ffmpeg', '-v', 'error', '-nostdin', '-i', self.source,
                 '-map', '0:a:0', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_f32le', audio])
@@ -1827,7 +1846,9 @@ def main():
         if args.download_only:
             pipeline.download()
         else:
-            pipeline.restore_video() if args.restore_video else pipeline.execute()
+            resident = os.getenv('KARAOKE_RESIDENT_MODELS') == '1' and not args.restore_video
+            with pipeline.resident_models() if resident else nullcontext():
+                pipeline.restore_video() if args.restore_video else pipeline.execute()
     except Exception as error:
         write_json(args.output/'error.json', processing_error(error, args.output))
         raise

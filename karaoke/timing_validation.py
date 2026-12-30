@@ -1097,7 +1097,6 @@ class AcousticReview:
 
 def main():
     import argparse
-    import hashlib
     import json
     import time
     from pathlib import Path
@@ -1107,6 +1106,7 @@ def main():
     from scipy.signal import resample_poly
 
     from phoneme_progress import ROOT
+    from stage_cache import file_digest as sha
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input',type=Path,required=True)
     parser.add_argument('--lyrics',type=Path,required=True)
@@ -1127,8 +1127,6 @@ def main():
     read=lambda p:json.loads(p.read_text())
     def write(p,value):
         tmp=p.with_suffix('.tmp');tmp.write_text(json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False)+'\n');tmp.replace(p)
-    def sha(p):
-        with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
     cues,lyrics=read(args.input),read(args.lyrics)
     wave,rate=sf.read(args.audio,dtype='float32',always_2d=True)
     frames=len(wave)

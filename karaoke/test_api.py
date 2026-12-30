@@ -6022,6 +6022,138 @@ def test_empty_alignment_error_identifies_the_failed_stage(tmp_path):
     assert caught.value.stage == 'align_words'
 
 
+@pytest.fixture
+def hosted_stage(tmp_path, monkeypatch):
+    """A stage script that a host may serve, with the module state that makes hosting worthwhile."""
+    from karaoke import stage_host
+    script = tmp_path/'stage.py'
+    script.write_text('''
+import json, os, subprocess, sys, time
+loaded = []
+def load():
+    loaded.append(os.getpid())
+def main():
+    action = sys.argv[1]
+    if not loaded:
+        load()
+    print(json.dumps([action, os.getpid(), len(loaded)]), flush=True)
+    if action == 'progress':
+        print('KARAOKE_STAGE_PROGRESS '+json.dumps(dict(completed=2, total=5, unit='lines')), flush=True)
+        # A helper program that reads standard input must not consume the next request.
+        subprocess.run([sys.executable, '-c', 'import sys; print("child", repr(sys.stdin.read()))'], check=True)
+        print('no final newline', end='')
+    elif action == 'raise':
+        raise ValueError('explained failure')
+    elif action == 'exit':
+        sys.exit(3)
+    elif action == 'crash':
+        os._exit(7)
+    elif action == 'hang':
+        time.sleep(60)
+def broken():
+    raise RuntimeError('preload problem')
+if __name__ == '__main__':
+    main()
+''')
+    monkeypatch.setitem(stage_host.STAGES, str(script), 'alignment')
+    output = tmp_path/'song'
+    output.mkdir()
+    pipeline = Pipeline(dict(url=URL), output)
+    def stage(action, timeout=60):
+        pipeline.run_process('align_words', [sys.executable, script, action], timeout)
+        return next(json.loads(line) for line in (output/'align_words.log').read_text().splitlines() if line[:1] == '[')
+    host = stage_host.StageHost(sys.executable)
+    pipeline.hosts['alignment'] = host
+    yield SimpleNamespace(pipeline=pipeline, stage=stage, host=host, script=script, log=output/'align_words.log')
+    host.close()
+
+
+def test_a_resident_stage_reports_exactly_like_its_own_process(hosted_stage, monkeypatch):
+    seen = []
+    publish = hosted_stage.pipeline.publish_progress
+    monkeypatch.setattr(hosted_stage.pipeline, 'publish_progress', lambda: (
+        seen.extend(dict(v) for v in hosted_stage.pipeline.stage_progress.values()), publish()))
+    logs = []
+    for hosts in (dict(hosted_stage.pipeline.hosts), {}):
+        hosted_stage.pipeline.hosts = hosts
+        seen.clear()
+        hosted_stage.stage('progress')
+        assert dict(completed=2, total=5, unit='lines', detail=None) in seen
+        logs.append(hosted_stage.log.read_text().splitlines()[1:])
+        for action in ('raise', 'exit'):
+            with pytest.raises(StageFailure):
+                hosted_stage.stage(action)
+    assert logs[0] == logs[1]
+    assert logs[0][-2:] == ["child ''", 'no final newline']
+
+
+def test_resident_stages_share_one_load_even_after_a_failed_stage(hosted_stage):
+    hosted_stage.host.preload(hosted_stage.script, 'broken')
+    hosted_stage.host.preload(hosted_stage.script, 'load')
+    first = hosted_stage.stage('progress')
+    assert 'preload problem' in hosted_stage.log.read_text()
+    with pytest.raises(StageFailure):
+        hosted_stage.stage('raise')
+    assert 'explained failure' in hosted_stage.log.read_text()
+    second = hosted_stage.stage('progress')
+    assert first[1:] == second[1:] == [first[1], 1]
+
+
+@pytest.mark.parametrize('action,timeout', [('crash', 60), ('hang', 3)])
+def test_a_lost_host_fails_its_stage_and_later_stages_run_separately(hosted_stage, action, timeout):
+    resident = hosted_stage.stage('progress')[1]
+    with pytest.raises(StageFailure):
+        hosted_stage.stage(action, timeout)
+    assert hosted_stage.host.process.poll() is not None
+    assert hosted_stage.stage('progress')[1] != resident
+
+
+def test_models_are_reused_only_inside_a_host_and_only_for_the_same_request(tmp_path, monkeypatch):
+    from karaoke import stage_cache
+    loads = []
+    @stage_cache.keep_in_host
+    def load_example(name):
+        loads.append(name)
+        return [name]
+    monkeypatch.setattr(stage_cache, 'kept', {})
+    assert load_example('a') is not load_example('a')
+    monkeypatch.setattr(stage_cache, 'resident', True)
+    assert load_example('a') is load_example('a')
+    assert load_example('b') == ['b']
+    assert load_example('a') == ['a']
+    assert loads == ['a', 'a', 'a', 'b', 'a']
+    weights, lyrics = tmp_path/'model.pt', tmp_path/'lyrics.json'
+    for path in (weights, lyrics):
+        path.write_text('old')
+        before = stage_cache.file_digest(path)
+        path.write_text('changed')
+        assert stage_cache.file_digest(path) != before
+
+
+def test_a_host_leaves_no_model_on_the_gpu_between_stages(monkeypatch):
+    from karaoke import stage_cache, stage_host
+    torch = pytest.importorskip('torch')
+    class Model(torch.nn.Module):
+        device = 'cuda'
+        def cpu(self):
+            self.device = 'cpu'
+            return self
+    singing, independent, separator, aligner = (Model() for _ in range(4))
+    kept = dict(read_singing_model=(('Chinese',), ('checkpoint', singing)), read_mms_model=(('folder',), independent),
+                cached_separator=(('music',), (separator, 'cuda')), read_aligner=(('large',), aligner))
+    monkeypatch.setattr(stage_cache, 'kept', kept)
+    stage_host.release_memory('align_lyrics_whisper.py')
+    assert singing.device == independent.device == 'cpu'
+    assert set(kept) == {'read_singing_model', 'read_mms_model'}
+
+
+def test_a_busy_host_does_not_delay_a_parallel_stage(hosted_stage):
+    resident = hosted_stage.stage('progress')[1]
+    with hosted_stage.host.busy:
+        assert hosted_stage.stage('progress')[1] != resident
+    assert hosted_stage.stage('progress')[1] == resident
+
+
 def test_poster_uses_thumbnail_or_video_frame_and_failure_is_optional(tmp_path, monkeypatch):
     from PIL import Image
     thumbnail = tmp_path/'thumbnail.jpg'

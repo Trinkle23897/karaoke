@@ -1094,6 +1094,48 @@ def test_removing_during_process_creation_waits_for_cleanup(tmp_path, monkeypatc
     asyncio.run(scenario())
 
 
+def test_a_removed_song_can_be_added_again_while_its_helpers_await_reaping(tmp_path, monkeypatch):
+    import errno
+    import os
+    import signal
+
+    # Like a pipeline waiting to download: it ends at once and leaves its helper processes to the system.
+    waiting = """import pathlib,subprocess,sys,time
+helpers=[subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'],
+    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) for _ in range(2)]
+pathlib.Path(sys.argv[1],'waiting').touch()
+time.sleep(60)
+"""
+    attempts = []
+    def worker(folder):
+        attempts.append(folder.name)
+        return [sys.executable, '-c', waiting, str(folder)] if len(attempts) == 1 else fake_worker(folder)
+    original = os.killpg
+    def macos_killpg(group, number):
+        """macOS reports EPERM, not ESRCH, once only exited processes are left in the group."""
+        try:
+            original(group, number)
+        except ProcessLookupError:
+            pass
+        if number == signal.SIGKILL:
+            raise PermissionError(errno.EPERM, 'Operation not permitted')
+    monkeypatch.setattr(os, 'killpg', macos_killpg)
+    app = create_app(tmp_path, worker_command=worker, version='test')
+    with TestClient(app) as client:
+        entry = client.post('/v1/room/entries', json={'url': URL}).json()['entries'][0]
+        deadline = time.monotonic()+8
+        while not (tmp_path/entry['job_id']/'waiting').exists():
+            assert time.monotonic() < deadline
+            time.sleep(.02)
+        removed = client.post('/v1/room/commands', json={'action': 'remove', 'entry_id': entry['id']})
+        assert removed.status_code == 200 and not app.state.worker.processes
+        assert app.state.store.read(entry['job_id'])['status'] == 'cancelled'
+        again = client.post('/v1/room/entries', json={'url': URL}).json()['entries'][0]
+        assert again['job_id'] == entry['job_id']
+        assert finished(client, entry['job_id'])['status'] == 'completed'
+    assert attempts == [entry['job_id']]*2
+
+
 @pytest.mark.parametrize('readd_during_cancel', [False, True])
 @pytest.mark.parametrize('force', [False, True])
 def test_remove_stops_descendants_and_resumes_only_completed_checkpoints(tmp_path, readd_during_cancel, force):

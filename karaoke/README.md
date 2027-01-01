@@ -10,6 +10,7 @@
 | `api.py`、`room.py`、`job_schema.py` | HTTP / SSE、单房间歌单、任务状态与请求校验 |
 | `cache.py`、`stage_cache.py`、`stage_progress.py` | 容量回收、检查点与阶段进度 |
 | `pipeline.py` | 下载、分离、歌词、对齐、封装和校验的调度 |
+| `stage_host.py` | 可选的常驻模型进程，同一首歌的各阶段共用已加载的模型 |
 | `song_sources.py`、`lyric_*.py`、`local_asr.py` | 来源身份、歌词检索、文本证据与识别 |
 | `benchmark_neural.py` | 正式流程使用的分离子进程入口；名字沿用早期实验 |
 | `experiments/cjk-onsets-v003/run.py` | 正式流程使用的中日文多窗口对齐，目录名沿用早期实验 |

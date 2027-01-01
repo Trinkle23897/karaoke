@@ -274,7 +274,7 @@ def process(job, model, protocol):
     return report
 
 
-if __name__ == '__main__':
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--jobs', type=Path, default=HERE/'jobs.json')
     parser.add_argument('--protocol', type=Path, default=HERE/'protocol.json')
@@ -297,3 +297,7 @@ if __name__ == '__main__':
         shutil.copy2(ROOT/name, snapshot/name)
         sources.append(dict(file=name, sha256=hashlib.sha256((ROOT/name).read_bytes()).hexdigest()))
     write(args.output/'report.json', dict(songs=reports, source_files=sources))
+
+
+if __name__ == '__main__':
+    main()

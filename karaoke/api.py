@@ -64,6 +64,7 @@ from .room import (
     artifact_url,
     remote_id,
 )
+from .stage_host import signal_group
 from .video_search import SearchCursorExpired, VideoSearch
 
 ROOT = Path(__file__).resolve().parent
@@ -653,10 +654,7 @@ class Worker:
 
     async def terminate(self, process):
         if process:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            signal_group(process, signal.SIGTERM)
             try:
                 await asyncio.wait_for(process.wait(), 5)
             except TimeoutError:
@@ -664,10 +662,7 @@ class Worker:
             finally:
                 # The parent can exit while a descendant ignores SIGTERM or
                 # closes stdout. Never let that orphan keep writing the cache.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                signal_group(process, signal.SIGKILL)
             await process.wait()
 
     async def consume(self, job_id):

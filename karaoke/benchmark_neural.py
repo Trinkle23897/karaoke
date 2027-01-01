@@ -6,7 +6,6 @@ audio-separator environment can be selected by the pipeline configuration.
 """
 
 import argparse
-import hashlib
 import inspect
 import json
 import logging
@@ -18,15 +17,12 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from stage_cache import file_digest as sha
+from stage_cache import keep_in_host
 from stage_progress import progress_items, report_progress
 
 ROOT = Path(__file__).resolve().parent
 EXPERIMENT = ROOT/'experiments'/'neural-v001'
-
-
-def sha(path):
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def snr(reference, error):
@@ -113,6 +109,88 @@ def run_cases(infer, output, metadata, cases_path=EXPERIMENT/'inputs.json', *, t
     return records
 
 
+def import_separator():
+    """Import the model library. Reports record the time to load a model without this."""
+    os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
+    os.environ.setdefault('NUMBA_CACHE_DIR', str(ROOT/'.cache/numba'))
+    if version('audio-separator') != '0.44.5':
+        raise ValueError('Inspected audio-separator 0.44.5 implementation required')
+    import torch
+    from audio_separator.separator import Separator
+    from audio_separator.separator.architectures import mdxc_separator
+    return torch, Separator, mdxc_separator
+
+
+def load_separator(model, config, batch_size):
+    """Load one checkpoint into main memory; stage_host.py can do this before the stage's turn."""
+    # Without an explicit YAML the registry chooses files that reuse could not check.
+    load = read_separator if config else read_separator.__wrapped__
+    return load(model, config, batch_size)
+
+
+@keep_in_host(lambda model, config, batch_size: [ROOT/'models/pretrained'/model, config])
+def read_separator(model, config, batch_size):
+    torch, Separator, mdxc_separator = import_separator()
+    if os.getenv('KARAOKE_EVENTS_STDOUT') == '1':
+        # This pinned implementation uses tqdm only around its inference loop.
+        mdxc_separator.tqdm = progress_items
+    torch.set_num_threads(4)
+    torch.manual_seed(42)
+    # Only its loader and demix() are used, so nothing is written to output_dir.
+    separator = Separator(log_level=logging.WARNING, model_file_dir=str(ROOT/'models/pretrained'),
+        output_dir=str(ROOT/'models/pretrained'), output_format='WAV', use_soundfile=True,
+        normalization_threshold=1.0, amplification_threshold=0.0, use_autocast=False,
+        mdxc_params={'segment_size': 256, 'override_model_segment_size': False,
+                     'batch_size': batch_size, 'overlap': 2, 'pitch_shift': 0})
+    # The library would move the model to a GPU while loading it, whichever song's turn it is.
+    separator.torch_device = torch.device('cpu')
+    separator.torch_device_mps = None
+    original_loader = separator.load_model_data_from_yaml
+    def typed_yaml(filename):
+        result = original_loader(filename)
+        result['is_roformer'] = True
+        result['model_type'] = ('mel_band_roformer' if 'num_bands' in result['model'] else 'bs_roformer')
+        return result
+    separator.load_model_data_from_yaml = typed_yaml
+    if config:
+        checkpoint = (ROOT/'models/pretrained'/model).resolve(strict=True)
+        config_path = Path(config).resolve(strict=True)
+        def local_model(filename):
+            if filename != model:
+                raise ValueError(f'Unexpected model requested: {filename}')
+            return filename, 'MDXC', checkpoint.stem, str(checkpoint), str(config_path)
+        separator.download_model_files = local_model
+    separator.load_model(model_filename=model)
+    instance = separator.model_instance
+    if not instance.is_roformer:
+        raise ValueError('Loaded separator model differs from the requested configuration')
+    cfg = instance.model_data_cfgdict
+    chunk = int(cfg.model.stft_hop_length)*(int(cfg.inference.dim_t)-1)
+    # The inspected local 0.44.5 implementation treats `overlap` as HOP seconds,
+    # not a fraction or overlap count. Explicitly request 50% window overlap.
+    instance.overlap = (chunk//2)/44100
+    return instance, chunk
+
+
+def move_separator(instance, device):
+    """Move a loaded model to the GPU; only a running stage, which holds its lane, may do this."""
+    import torch
+    if device == 'auto':
+        device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
+    if device == 'mps' and not torch.backends.mps.is_available():
+        raise RuntimeError('MPS is not available')
+    if device == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA is not available')
+    instance.torch_device = torch.device(device)
+    instance.torch_device_mps = torch.device('mps') if device == 'mps' else None
+    instance.model_run.to(instance.torch_device)
+    if device == 'mps':
+        torch.mps.synchronize()
+    elif device == 'cuda':
+        torch.cuda.synchronize()
+    return device
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', required=True)
@@ -129,62 +207,12 @@ def main():
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error('--batch-size must be positive')
-    os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
-    os.environ.setdefault('NUMBA_CACHE_DIR', str(ROOT/'.cache/numba'))
-    import torch
-    from audio_separator.separator import Separator
-    from audio_separator.separator.architectures import mdxc_separator
-    if version('audio-separator') != '0.44.5':
-        raise ValueError('Inspected audio-separator 0.44.5 implementation required')
-    if os.getenv('KARAOKE_EVENTS_STDOUT') == '1':
-        # This pinned implementation uses tqdm only around its inference loop.
-        mdxc_separator.tqdm = progress_items
     report_progress(detail='加载模型')
-    device = args.device
-    if device == 'auto':
-        device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
-    if device == 'mps' and not torch.backends.mps.is_available():
-        raise RuntimeError('MPS is not available')
-    if device == 'cuda' and not torch.cuda.is_available():
-        raise RuntimeError('CUDA is not available')
-    torch.set_num_threads(4)
-    torch.manual_seed(42)
+    torch, _, mdxc_separator = import_separator()
     started = time.perf_counter()
-    separator = Separator(log_level=logging.WARNING, model_file_dir=str(ROOT/'models/pretrained'),
-        output_dir=str(args.output), output_format='WAV', use_soundfile=True,
-        normalization_threshold=1.0, amplification_threshold=0.0, use_autocast=False,
-        mdxc_params={'segment_size': 256, 'override_model_segment_size': False,
-                     'batch_size': args.batch_size, 'overlap': 2, 'pitch_shift': 0})
-    separator.torch_device = torch.device(device)
-    separator.torch_device_mps = torch.device('mps') if device == 'mps' else None
-    original_loader = separator.load_model_data_from_yaml
-    def typed_yaml(filename):
-        config = original_loader(filename)
-        config['is_roformer'] = True
-        config['model_type'] = ('mel_band_roformer' if 'num_bands' in config['model'] else 'bs_roformer')
-        return config
-    separator.load_model_data_from_yaml = typed_yaml
-    if args.config:
-        checkpoint = (ROOT/'models/pretrained'/args.model).resolve(strict=True)
-        config_path = args.config.resolve(strict=True)
-        def local_model(filename):
-            if filename != args.model:
-                raise ValueError(f'Unexpected model requested: {filename}')
-            return filename, 'MDXC', checkpoint.stem, str(checkpoint), str(config_path)
-        separator.download_model_files = local_model
-    separator.load_model(model_filename=args.model)
-    instance = separator.model_instance
-    if not instance.is_roformer or separator.torch_device.type != device:
-        raise ValueError('Loaded separator model or device differs from the requested configuration')
-    cfg = instance.model_data_cfgdict
-    chunk = int(cfg.model.stft_hop_length)*(int(cfg.inference.dim_t)-1)
-    # The inspected local 0.44.5 implementation treats `overlap` as HOP seconds,
-    # not a fraction or overlap count. Explicitly request 50% window overlap.
-    instance.overlap = (chunk//2)/44100
-    if device == 'mps':
-        torch.mps.synchronize()
-    elif device == 'cuda':
-        torch.cuda.synchronize()
+    config_path = args.config.resolve(strict=True) if args.config else None
+    instance, chunk = load_separator(args.model, args.config and str(args.config), args.batch_size)
+    device = move_separator(instance, args.device)
     load_seconds = time.perf_counter()-started
     def infer(x):
         gain = min(1., .7/max(float(np.max(np.abs(x))), 1e-8))

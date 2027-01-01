@@ -16,6 +16,7 @@ from scipy.signal import resample_poly
 
 from lyric_progress import canonical_positions
 from phoneme_progress import ROOT, phoneme_sequence, spoken_units
+from stage_cache import keep_in_host
 from stage_progress import progress_items, report_progress
 
 
@@ -144,24 +145,36 @@ def ctc_word_units(logits, units, vocab, begin, frame_seconds):
     return result
 
 
+def singing_checkpoint(language):
+    folder=ROOT/'models/alignment/sofa'/('japanese' if language=='Japanese' else 'mandarin')
+    return next(folder.rglob('*.ckpt'))
+
+
+@keep_in_host(lambda language: [singing_checkpoint(language)])
+def read_singing_model(language):
+    """Consecutive stages in one process share these weights, in main memory between them."""
+    sys.path.insert(0,str(ROOT/'research/subtitles-2026-09-18/sofa'))
+    from modules.rmvpe.spec import MelSpectrogram
+    from modules.task.forced_alignment import LitForcedAlignmentTask
+    checkpoint=singing_checkpoint(language)
+    weights=torch.load(checkpoint,map_location='cpu',weights_only=True)
+    model=LitForcedAlignmentTask(**weights['hyper_parameters'])
+    model.load_state_dict(weights['state_dict'])
+    model.eval()
+    c=model.melspec_config
+    extract=MelSpectrogram(n_mel_channels=c['n_mels'],sampling_rate=c['sample_rate'],
+        win_length=c['win_length'],hop_length=c['hop_length'],n_fft=c['n_fft'],
+        mel_fmin=c['fmin'],mel_fmax=c['fmax'],clamp=c['clamp'])
+    # infer() replaces the decoder per request, so keep the model's own one.
+    return checkpoint,model,model._decode,extract
+
+
 class SingingAligner:
     def __init__(self,language,device):
-        sys.path.insert(0,str(ROOT/'research/subtitles-2026-09-18/sofa'))
-        from modules.rmvpe.spec import MelSpectrogram
-        from modules.task.forced_alignment import LitForcedAlignmentTask
-        folder=ROOT/'models/alignment/sofa'/('japanese' if language=='Japanese' else 'mandarin')
-        self.checkpoint=next(folder.rglob('*.ckpt'))
-        weights=torch.load(self.checkpoint,map_location='cpu',weights_only=True)
-        self.model=LitForcedAlignmentTask(**weights['hyper_parameters'])
-        self.model.load_state_dict(weights['state_dict'])
-        self.model.eval().to(device)
+        self.checkpoint,self.model,self.decode,self.extract=read_singing_model(language)
+        self.model.to(device)
         self.device=device
         self.config=self.model.melspec_config
-        self.decode=self.model._decode
-        c=self.config
-        self.extract=MelSpectrogram(n_mel_channels=c['n_mels'],sampling_rate=c['sample_rate'],
-            win_length=c['win_length'],hop_length=c['hop_length'],n_fft=c['n_fft'],
-            mel_fmin=c['fmin'],mel_fmax=c['fmax'],clamp=c['clamp'])
 
     def infer(self,audio,begin,units,cue,*,decoder='phonemes',use_word_priors=True):
         if decoder not in ('phonemes', 'ctc'):

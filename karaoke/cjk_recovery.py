@@ -1,6 +1,7 @@
 """Recover merged highlights with independent acoustic corroboration."""
 import re
 from copy import deepcopy
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
@@ -9,7 +10,16 @@ from scipy.signal import resample_poly
 
 from align_lyric_phonemes import protect_line_order
 from phoneme_progress import ROOT, chinese_pronunciation_text, spoken_units
+from stage_cache import keep_in_host
 from subtitles import highlight_coverage_errors, highlight_spans, latin_word_spans, latin_word_text
+
+
+@keep_in_host(lambda directory: [Path(directory)/'model.pt'])
+def read_mms_model(directory):
+    """Read weights into main memory; the caller moves them to its device."""
+    import torchaudio
+    return torchaudio.pipelines.MMS_FA.get_model(dl_kwargs={'model_dir': directory,
+                                                            'progress': False}).eval()
 
 
 class AcousticWitness:
@@ -28,8 +38,7 @@ class AcousticWitness:
             raise ValueError('Independent MMS alignment weights are unavailable')
         if self.model is None:
             self.bundle = torchaudio.pipelines.MMS_FA
-            self.model = self.bundle.get_model(dl_kwargs={'model_dir': str(weights.parent),
-                                                          'progress': False}).to(self.device).eval()
+            self.model = read_mms_model(str(weights.parent)).to(self.device)
         assert self.bundle is not None
         if language == 'Japanese':
             units = spoken_units(cue['text'], language)

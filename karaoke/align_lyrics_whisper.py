@@ -6,7 +6,7 @@ import inspect
 import json
 import time
 from collections.abc import Iterable
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from importlib.metadata import version
 from pathlib import Path
@@ -17,12 +17,14 @@ import regex
 import soundfile as sf
 import stable_whisper
 import torch
+import whisper
 from scipy.ndimage import binary_closing
 from stable_whisper import timing as whisper_timing
 from whisper.timing import dtw_cpu
 
 from local_asr import alignment_language
 from lyric_progress import map_words
+from stage_cache import file_digest, keep_in_host
 from stage_progress import progress_items, report_progress
 from subtitles import lyric_cues, normalized, presentation_cues, write_captions
 
@@ -32,8 +34,7 @@ SCRIPT_BOUNDARY = regex.compile(
 
 
 def sha(path):
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+    return file_digest(path)
 
 
 def json_number(value):
@@ -1303,11 +1304,41 @@ def refine_chinese_onsets(cues, raw_blocks, audio, language):
     return changes
 
 
+def whisper_weights(name):
+    return Path(__file__).resolve().parent/f'models/alignment/whisper/{name}.pt'
+
+
+def weights_complete(name):
+    """Make the same check as load_model(), which downloads any other file again in place."""
+    weights = whisper_weights(name)
+    return weights.is_file() and sha(weights) == whisper._MODELS[name].split('/')[-2]
+
+
+@keep_in_host(lambda name: [whisper_weights(name)])
+def read_aligner(name):
+    """Read weights into main memory, where they can wait without occupying the GPU."""
+    weights = whisper_weights(name)
+    with ExitStack() as handles:
+        # Nothing writes to complete weights, so reading them needs neither a lock nor a
+        # writable folder. Otherwise one process downloads, and the next ones check again.
+        if not weights_complete(name):
+            import fcntl
+            weights.parent.mkdir(parents=True, exist_ok=True)
+            lock = handles.enter_context(weights.resolve().with_suffix('.lock').open('a'))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        return stable_whisper.load_model(name, device='cpu', download_root=str(weights.parent))
+
+
+def preload(name):
+    """Read complete weights early; the first download belongs to the stage that needs them."""
+    if weights_complete(name):
+        read_aligner(name)
+
+
 def load_aligner(name, device):
     if device == 'mps':
         whisper_timing.dtw = lambda x: dtw_cpu(x.detach().cpu().double().numpy())  # ty: ignore[invalid-assignment] # Replace the third-party DTW function for MPS support.
-    model = stable_whisper.load_model(name, device='cpu',
-        download_root=str(Path(__file__).resolve().parent/'models/alignment/whisper'))
+    model = read_aligner(name)
     # Sparse attention-head indices must stay on the host, including on MPS.
     heads = model._buffers.pop('alignment_heads')
     model.to(device)

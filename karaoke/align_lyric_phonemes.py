@@ -145,14 +145,18 @@ def ctc_word_units(logits, units, vocab, begin, frame_seconds):
     return result
 
 
-@keep_in_host
+def singing_checkpoint(language):
+    folder=ROOT/'models/alignment/sofa'/('japanese' if language=='Japanese' else 'mandarin')
+    return next(folder.rglob('*.ckpt'))
+
+
+@keep_in_host(lambda language: [singing_checkpoint(language)])
 def read_singing_model(language):
     """Consecutive stages in one process share these weights, in main memory between them."""
     sys.path.insert(0,str(ROOT/'research/subtitles-2026-09-18/sofa'))
     from modules.rmvpe.spec import MelSpectrogram
     from modules.task.forced_alignment import LitForcedAlignmentTask
-    folder=ROOT/'models/alignment/sofa'/('japanese' if language=='Japanese' else 'mandarin')
-    checkpoint=next(folder.rglob('*.ckpt'))
+    checkpoint=singing_checkpoint(language)
     weights=torch.load(checkpoint,map_location='cpu',weights_only=True)
     model=LitForcedAlignmentTask(**weights['hyper_parameters'])
     model.load_state_dict(weights['state_dict'])

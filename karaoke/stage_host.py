@@ -167,7 +167,7 @@ def release_memory(script):
     """
     if Path(script).name in ('align_lyrics_whisper.py', 'timing_validation.py'):
         stage_cache.kept.pop('read_aligner', None)  # Several times the size of the singing models.
-    stage_cache.kept.pop('cached_separator', None)  # Each separation stage uses another model.
+    stage_cache.kept.pop('read_separator', None)  # Each separation stage uses another model.
     torch = sys.modules.get('torch')
     if torch is None:
         return

@@ -1,6 +1,7 @@
 """Recover merged highlights with independent acoustic corroboration."""
 import re
 from copy import deepcopy
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
@@ -13,7 +14,7 @@ from stage_cache import keep_in_host
 from subtitles import highlight_coverage_errors, highlight_spans, latin_word_spans, latin_word_text
 
 
-@keep_in_host
+@keep_in_host(lambda directory: [Path(directory)/'model.pt'])
 def read_mms_model(directory):
     """Read weights into main memory; the caller moves them to its device."""
     import torchaudio

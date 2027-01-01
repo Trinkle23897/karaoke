@@ -289,7 +289,7 @@ class Pipeline:
         try:
             self.hosts['separation'] = StageHost(self.separator_python)
             self.hosts['separation'].preload('benchmark_neural.py', 'load_separator', model+'.ckpt',
-                str(ROOT/f'models/pretrained/{model}.yaml'), self.device, batch_size)
+                str(ROOT/f'models/pretrained/{model}.yaml'), batch_size)
             self.hosts['alignment'] = StageHost(sys.executable)
             self.hosts['alignment'].preload('align_lyrics_whisper.py', 'preload', 'large-v3-turbo')
             yield

@@ -6108,26 +6108,211 @@ def test_a_lost_host_fails_its_stage_and_later_stages_run_separately(hosted_stag
     assert hosted_stage.stage('progress')[1] != resident
 
 
-def test_models_are_reused_only_inside_a_host_and_only_for_the_same_request(tmp_path, monkeypatch):
+def test_models_are_reused_only_inside_a_host_and_only_while_their_files_are_unchanged(tmp_path, monkeypatch):
     from karaoke import stage_cache
-    loads = []
-    @stage_cache.keep_in_host
+    weights, config = tmp_path/'model.pt', tmp_path/'model.yaml'
+    weights.write_text('weights 1')
+    config.write_text('dim_t: 801')
+    @stage_cache.keep_in_host(lambda name: [weights, config])
     def load_example(name):
-        loads.append(name)
-        return [name]
+        return [name, weights.read_text(), config.read_text()]
     monkeypatch.setattr(stage_cache, 'kept', {})
     assert load_example('a') is not load_example('a')
     monkeypatch.setattr(stage_cache, 'resident', True)
-    assert load_example('a') is load_example('a')
-    assert load_example('b') == ['b']
-    assert load_example('a') == ['a']
-    assert loads == ['a', 'a', 'a', 'b', 'a']
-    weights, lyrics = tmp_path/'model.pt', tmp_path/'lyrics.json'
-    for path in (weights, lyrics):
-        path.write_text('old')
+    first = load_example('a')
+    assert load_example('a') is first
+    assert load_example('b')[0] == 'b'
+    assert load_example('a') is not first
+    for path, text in ((config, 'dim_t: 401'), (weights, 'weights 2')):
         before = stage_cache.file_digest(path)
-        path.write_text('changed')
+        path.with_suffix('.new').write_text(text)  # Same length, as when one digit is edited.
+        path.with_suffix('.new').replace(path)
         assert stage_cache.file_digest(path) != before
+        assert load_example('a') == ['a', weights.read_text(), config.read_text()]
+        assert load_example('a') is load_example('a')
+
+
+@pytest.fixture
+def separation_song(tmp_path, monkeypatch):
+    """The real separation stage and pipeline; the model library, weights and host pipe are stand-ins."""
+    from pathlib import Path
+    from types import ModuleType
+
+    import soundfile as sf
+    import torch
+
+    import benchmark_neural
+    import stage_cache
+    from karaoke import pipeline as pipeline_module
+    from karaoke import stage_host
+    events = []
+    class Weights(torch.nn.Module):
+        def to(self, device):  # ty: ignore[invalid-method-override] # Records the move without needing a GPU.
+            events.append(f'move to {device}')
+            return self
+    class Separator:
+        """Like audio-separator, choose an available GPU and load the model straight onto it."""
+        download_model_files: Any  # Replaced by the stage with its local files.
+        def __init__(self, **options):
+            self.torch_device = torch.device('cuda')
+        def load_model_data_from_yaml(self, path):
+            return json.loads(Path(path).read_text())
+        def load_model(self, model_filename):
+            config = self.load_model_data_from_yaml(self.download_model_files(model_filename)[-1])
+            events.append(f'load on {self.torch_device}')
+            self.model_instance = SimpleNamespace(is_roformer=True, model_run=Weights(), torch_device=self.torch_device,
+                demix=lambda samples: dict(vocals=samples), model_data_cfgdict=SimpleNamespace(
+                    model=SimpleNamespace(**config['model']), inference=SimpleNamespace(**config['inference'])))
+    parts: dict[str, Any] = {name: ModuleType(name) for name in ('audio_separator', 'audio_separator.separator',
+        'audio_separator.separator.architectures', 'audio_separator.separator.architectures.mdxc_separator')}
+    parts['audio_separator.separator'].Separator = Separator
+    runner = parts['audio_separator.separator.architectures.mdxc_separator']
+    runner.__file__ = __file__
+    parts['audio_separator.separator.architectures'].mdxc_separator = runner
+    for name, module in parts.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(benchmark_neural, 'version', lambda name: '0.44.5')
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    for name in ('synchronize', 'empty_cache'):
+        monkeypatch.setattr(torch.cuda, name, lambda: None)
+    class Host:
+        def __init__(self, python):
+            self.python, self.busy = str(python), threading.Lock()
+            self.process = SimpleNamespace(poll=lambda: None)
+        def preload(self, script, function='', *arguments):
+            if script == 'benchmark_neural.py':
+                getattr(benchmark_neural, function)(*arguments)
+        def run(self, command, timeout, receive):
+            try:
+                return stage_host.call_stage(command[0], command[1:])
+            finally:
+                stage_host.release_memory(command[0])
+        def close(self):
+            stage_cache.kept.clear()
+    monkeypatch.setattr(pipeline_module, 'StageHost', Host)
+    monkeypatch.setattr(stage_host, 'stage_cache', stage_cache)
+    monkeypatch.setattr(stage_cache, 'resident', True)
+    monkeypatch.setattr(stage_cache, 'kept', {})
+    monkeypatch.setattr(sys, 'argv', sys.argv)
+    root = tmp_path/'code'
+    models = root/'models/pretrained'
+    models.mkdir(parents=True)
+    (root/'benchmark_neural.py').touch()
+    for model in ('vocals_mel_band_roformer', 'karaoke_bs_roformer_anvuew'):
+        (models/f'{model}.ckpt').write_text('weights')
+        (models/f'{model}.yaml').write_text(json.dumps(dict(model=dict(stft_hop_length=10), inference=dict(dim_t=81))))
+    monkeypatch.setattr(pipeline_module, 'ROOT', root)
+    monkeypatch.setattr(benchmark_neural, 'ROOT', root)
+    monkeypatch.setenv('KARAOKE_STAGE_LOCK_DIR', str(tmp_path/'slots'))
+    output = tmp_path/'song'
+    output.mkdir()
+    audio = output/'source-44100.wav'
+    sf.write(audio, np.random.default_rng(1).uniform(-.5, .5, (4410, 2)), 44100, subtype='FLOAT')
+    def song():
+        pipeline = Pipeline(dict(url=URL), output, device='cuda')
+        def separate(stage, model, source, folder):
+            inputs = output/f'{stage}.json'
+            inputs.write_text(json.dumps([dict(id='song', input=str(source),
+                input_sha256=hashlib.sha256(source.read_bytes()).hexdigest())]))
+            pipeline.run(stage, [sys.executable, '-u', stage_host.ROOT/'benchmark_neural.py', '--device', 'cuda',
+                '--target-only', '--model', model+'.ckpt', '--config', models/f'{model}.yaml',
+                '--inputs', inputs, '--output', output/folder])
+        def music():
+            separate('separate_music', 'vocals_mel_band_roformer', audio, 'music-separation')
+        def lead():
+            separate('separate_lead', 'karaoke_bs_roformer_anvuew', output/'music-separation/song/vocals.wav', 'lead-separation')
+        return SimpleNamespace(pipeline=pipeline, music=music, lead=lead)
+    return SimpleNamespace(new=song, events=events, output=output, slots=tmp_path/'slots',
+                           config=models/'vocals_mel_band_roformer.yaml')
+
+
+def test_a_separation_model_stays_off_the_gpu_while_another_song_has_the_lane(separation_song):
+    import fcntl
+    from concurrent.futures import ThreadPoolExecutor
+    song, events = separation_song.new(), separation_song.events
+    separation_song.slots.mkdir()
+    with (separation_song.slots/'separation.lock').open('a') as other, ThreadPoolExecutor(1) as pool:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        with song.pipeline.resident_models():
+            stage = pool.submit(song.music)
+            try:
+                deadline = time.monotonic()+8
+                while not song.pipeline.stage_progress.get('separate_music', {}).get('waiting') and not stage.done():
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
+                assert events == ['load on cpu']
+            finally:
+                fcntl.flock(other, fcntl.LOCK_UN)
+            stage.result()
+    assert events == ['load on cpu', 'move to cuda']
+
+
+def test_a_preloaded_separation_model_stays_off_the_gpu_when_both_stages_are_cached(separation_song):
+    first, events = separation_song.new(), separation_song.events
+    with first.pipeline.resident_models():
+        first.music()
+        first.lead()
+    assert events == ['load on cpu', 'move to cuda']*2
+    events.clear()
+    again = separation_song.new()
+    with again.pipeline.resident_models():
+        again.music()
+        again.lead()
+    assert {name: row['status'] for name, row in again.pipeline.timeline.items()} == dict(
+        separate_music='cached', separate_lead='cached')
+    assert events == ['load on cpu']
+
+
+def test_a_configuration_edited_after_preloading_is_the_one_that_runs(separation_song):
+    song, config = separation_song.new(), separation_song.config
+    with song.pipeline.resident_models():
+        config.write_text(config.read_text().replace('81', '41'))
+        song.music()
+    record = json.loads((separation_song.output/'music-separation/model.json').read_text())
+    assert record['config']['sha256'] == hashlib.sha256(config.read_bytes()).hexdigest()
+    assert record['chunk_samples'] == 10*(41-1)
+    assert separation_song.events == ['load on cpu', 'load on cpu', 'move to cuda']
+
+
+def test_whisper_weights_are_downloaded_once_and_never_by_a_preload(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from karaoke import align_lyrics_whisper as aligner
+    content = b'complete whisper weights'
+    weights = tmp_path/'whisper/large-v3-turbo.pt'
+    monkeypatch.setattr(aligner, 'whisper_weights', lambda name: weights)
+    monkeypatch.setitem(aligner.whisper._MODELS, 'large-v3-turbo',
+                        f'https://example.invalid/{hashlib.sha256(content).hexdigest()}/large-v3-turbo.pt')
+    downloads, loads = [], []
+    half, finish = threading.Event(), threading.Event()
+    def load_model(name, *, device, download_root):
+        # As in openai-whisper: anything but the complete file is downloaded over it, in place.
+        if not weights.is_file() or weights.read_bytes() != content:
+            downloads.append(name)
+            with weights.open('wb') as stream:
+                stream.write(content[:10])
+                stream.flush()
+                half.set()
+                assert finish.wait(8)
+                stream.write(content[10:])
+            assert weights.read_bytes() == content
+        loads.append(name)
+    monkeypatch.setattr(aligner.stable_whisper, 'load_model', load_model)
+    aligner.preload('large-v3-turbo')
+    assert not downloads and not weights.exists()
+    with ThreadPoolExecutor(2) as pool:
+        stages = [pool.submit(aligner.read_aligner, 'large-v3-turbo') for _ in range(2)]
+        try:
+            assert half.wait(8)
+            aligner.preload('large-v3-turbo')  # Another song starts while the file is half written.
+            assert downloads == ['large-v3-turbo'] and not loads
+        finally:
+            finish.set()
+        for stage in stages:
+            stage.result()
+    assert len(downloads) == 1 and len(loads) == 2
+    aligner.preload('large-v3-turbo')
+    assert len(downloads) == 1 and len(loads) == 3
 
 
 def test_a_host_leaves_no_model_on_the_gpu_between_stages(monkeypatch):
@@ -6140,7 +6325,7 @@ def test_a_host_leaves_no_model_on_the_gpu_between_stages(monkeypatch):
             return self
     singing, independent, separator, aligner = (Model() for _ in range(4))
     kept = dict(read_singing_model=(('Chinese',), ('checkpoint', singing)), read_mms_model=(('folder',), independent),
-                cached_separator=(('music',), (separator, 'cuda')), read_aligner=(('large',), aligner))
+                read_separator=(('music',), (separator, 1)), read_aligner=(('large',), aligner))
     monkeypatch.setattr(stage_cache, 'kept', kept)
     stage_host.release_memory('align_lyrics_whisper.py')
     assert singing.device == independent.device == 'cpu'

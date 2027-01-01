@@ -18,17 +18,25 @@ resident: bool = False
 kept: dict[str, tuple] = {}
 
 
-def keep_in_host(load):
-    """Let consecutive stages in one stage_host.py process share the latest result."""
-    @wraps(load)
-    def call(*request):
-        if not resident:
-            return load(*request)
-        if load.__name__ not in kept or kept[load.__name__][0] != request:
-            kept.pop(load.__name__, None)  # Free the previous model before reading another.
-            kept[load.__name__] = request, load(*request)
-        return kept[load.__name__][1]
-    return call
+def keep_in_host(files):
+    """Let consecutive stages in one stage_host.py process share a loader's latest result.
+
+    `files(*request)` lists the weights and configuration that the loader reads. Once one
+    of them changes it is loaded again, so a stage uses the version whose hash it records.
+    """
+    def wrap(load):
+        @wraps(load)
+        def call(*request):
+            if not resident:
+                return load(*request)
+            # Hash before loading: a file replaced meanwhile will not match at the next use.
+            version = request, [file_digest(p) if Path(p).is_file() else None for p in files(*request)]
+            if load.__name__ not in kept or kept[load.__name__][0] != version:
+                kept.pop(load.__name__, None)  # Free the previous model before reading another.
+                kept[load.__name__] = version, load(*request)
+            return kept[load.__name__][1]
+        return call
+    return wrap
 
 
 def file_digest(path):
@@ -37,11 +45,11 @@ def file_digest(path):
     if not resident or path.suffix not in ('.pt', '.ckpt'):
         return digest(path)
     stat = path.stat()
-    return _weights_digest(path, stat.st_size, stat.st_mtime_ns)
+    return _weights_digest(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
 
 
 @cache
-def _weights_digest(path, size, modified):
+def _weights_digest(path, version):
     return digest(path)
 
 

@@ -17,6 +17,7 @@ import regex
 import soundfile as sf
 import stable_whisper
 import torch
+import whisper
 from scipy.ndimage import binary_closing
 from stable_whisper import timing as whisper_timing
 from whisper.timing import dtw_cpu
@@ -1303,16 +1304,29 @@ def refine_chinese_onsets(cues, raw_blocks, audio, language):
     return changes
 
 
-@keep_in_host
+def whisper_weights(name):
+    return Path(__file__).resolve().parent/f'models/alignment/whisper/{name}.pt'
+
+
+@keep_in_host(lambda name: [whisper_weights(name)])
 def read_aligner(name):
     """Read weights into main memory, where they can wait without occupying the GPU."""
-    return stable_whisper.load_model(name, device='cpu',
-        download_root=str(Path(__file__).resolve().parent/'models/alignment/whisper'))
+    import fcntl
+    weights = whisper_weights(name)
+    weights.parent.mkdir(parents=True, exist_ok=True)
+    # load_model() checks the file and downloads missing or partial weights over it, so
+    # no other process may read or write it until that is done.
+    with weights.with_suffix('.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return stable_whisper.load_model(name, device='cpu', download_root=str(weights.parent))
 
 
 def preload(name):
-    read_aligner(name)
-    sha(Path(__file__).resolve().parent/f'models/alignment/whisper/{name}.pt')
+    """Read complete weights early; the first download belongs to the stage that needs them."""
+    weights = whisper_weights(name)
+    expected = whisper._MODELS[name].split('/')[-2]  # Whisper's own check before it downloads again.
+    if weights.is_file() and sha(weights) == expected:
+        read_aligner(name)
 
 
 def load_aligner(name, device):

@@ -109,24 +109,19 @@ def run_cases(infer, output, metadata, cases_path=EXPERIMENT/'inputs.json', *, t
     return records
 
 
-def load_separator(model, config, device, batch_size):
-    """Load one checkpoint; stage_host.py can do this before the audio is ready."""
+def load_separator(model, config, batch_size):
+    """Load one checkpoint into main memory; stage_host.py can do this before the stage's turn."""
     os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
     os.environ.setdefault('NUMBA_CACHE_DIR', str(ROOT/'.cache/numba'))
-    import torch
     if version('audio-separator') != '0.44.5':
         raise ValueError('Inspected audio-separator 0.44.5 implementation required')
-    if device == 'auto':
-        device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
-    if device == 'mps' and not torch.backends.mps.is_available():
-        raise RuntimeError('MPS is not available')
-    if device == 'cuda' and not torch.cuda.is_available():
-        raise RuntimeError('CUDA is not available')
-    return cached_separator(model, config, device, batch_size)
+    # Without an explicit YAML the registry chooses files that reuse could not check.
+    load = read_separator if config else read_separator.__wrapped__
+    return load(model, config, batch_size)
 
 
-@keep_in_host
-def cached_separator(model, config, device, batch_size):
+@keep_in_host(lambda model, config, batch_size: [ROOT/'models/pretrained'/model, config])
+def read_separator(model, config, batch_size):
     import torch
     from audio_separator.separator import Separator
     from audio_separator.separator.architectures import mdxc_separator
@@ -141,8 +136,9 @@ def cached_separator(model, config, device, batch_size):
         normalization_threshold=1.0, amplification_threshold=0.0, use_autocast=False,
         mdxc_params={'segment_size': 256, 'override_model_segment_size': False,
                      'batch_size': batch_size, 'overlap': 2, 'pitch_shift': 0})
-    separator.torch_device = torch.device(device)
-    separator.torch_device_mps = torch.device('mps') if device == 'mps' else None
+    # The library would move the model to a GPU while loading it, whichever song's turn it is.
+    separator.torch_device = torch.device('cpu')
+    separator.torch_device_mps = None
     original_loader = separator.load_model_data_from_yaml
     def typed_yaml(filename):
         result = original_loader(filename)
@@ -160,18 +156,33 @@ def cached_separator(model, config, device, batch_size):
         separator.download_model_files = local_model
     separator.load_model(model_filename=model)
     instance = separator.model_instance
-    if not instance.is_roformer or separator.torch_device.type != device:
-        raise ValueError('Loaded separator model or device differs from the requested configuration')
+    if not instance.is_roformer:
+        raise ValueError('Loaded separator model differs from the requested configuration')
     cfg = instance.model_data_cfgdict
     chunk = int(cfg.model.stft_hop_length)*(int(cfg.inference.dim_t)-1)
     # The inspected local 0.44.5 implementation treats `overlap` as HOP seconds,
     # not a fraction or overlap count. Explicitly request 50% window overlap.
     instance.overlap = (chunk//2)/44100
+    return instance, chunk, mdxc_separator
+
+
+def move_separator(instance, device):
+    """Move a loaded model to the GPU; only a running stage, which holds its lane, may do this."""
+    import torch
+    if device == 'auto':
+        device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
+    if device == 'mps' and not torch.backends.mps.is_available():
+        raise RuntimeError('MPS is not available')
+    if device == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA is not available')
+    instance.torch_device = torch.device(device)
+    instance.torch_device_mps = torch.device('mps') if device == 'mps' else None
+    instance.model_run.to(instance.torch_device)
     if device == 'mps':
         torch.mps.synchronize()
     elif device == 'cuda':
         torch.cuda.synchronize()
-    return instance, device, chunk, mdxc_separator
+    return device
 
 
 def main():
@@ -193,8 +204,8 @@ def main():
     report_progress(detail='加载模型')
     started = time.perf_counter()
     config_path = args.config.resolve(strict=True) if args.config else None
-    instance, device, chunk, mdxc_separator = load_separator(args.model, args.config and str(args.config),
-                                                             args.device, args.batch_size)
+    instance, chunk, mdxc_separator = load_separator(args.model, args.config and str(args.config), args.batch_size)
+    device = move_separator(instance, args.device)
     import torch
     load_seconds = time.perf_counter()-started
     def infer(x):

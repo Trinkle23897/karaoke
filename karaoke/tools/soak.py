@@ -23,6 +23,7 @@ import httpx
 
 from karaoke.job_schema import playback_stems, provider_error, retry_fields, video_url
 from karaoke.local_asr import offline
+from karaoke.stage_host import signal_group
 
 REQUIRED = {'mv', 'instrumental', 'backing_vocals', 'lead_vocals', 'subtitles',
             'instrumental_preview', 'backing_vocals_preview', 'lead_vocals_preview'}
@@ -433,10 +434,7 @@ def run_probe(client, base, folder, command, *, resume_preparation=None, session
                 session.cancelled.set()
                 raise
             finally:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                signal_group(process, signal.SIGTERM)
                 try:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -444,10 +442,7 @@ def run_probe(client, base, folder, command, *, resume_preparation=None, session
                 finally:
                     # The parent may exit before a descendant closes stdout.
                     # Release the entire group before joining the output reader.
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    signal_group(process, signal.SIGKILL)
                 process.wait()
             if output is not None:
                 output.result()

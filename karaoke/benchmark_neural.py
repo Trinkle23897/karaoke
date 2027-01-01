@@ -109,12 +109,20 @@ def run_cases(infer, output, metadata, cases_path=EXPERIMENT/'inputs.json', *, t
     return records
 
 
-def load_separator(model, config, batch_size):
-    """Load one checkpoint into main memory; stage_host.py can do this before the stage's turn."""
+def import_separator():
+    """Import the model library. Reports record the time to load a model without this."""
     os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
     os.environ.setdefault('NUMBA_CACHE_DIR', str(ROOT/'.cache/numba'))
     if version('audio-separator') != '0.44.5':
         raise ValueError('Inspected audio-separator 0.44.5 implementation required')
+    import torch
+    from audio_separator.separator import Separator
+    from audio_separator.separator.architectures import mdxc_separator
+    return torch, Separator, mdxc_separator
+
+
+def load_separator(model, config, batch_size):
+    """Load one checkpoint into main memory; stage_host.py can do this before the stage's turn."""
     # Without an explicit YAML the registry chooses files that reuse could not check.
     load = read_separator if config else read_separator.__wrapped__
     return load(model, config, batch_size)
@@ -122,9 +130,7 @@ def load_separator(model, config, batch_size):
 
 @keep_in_host(lambda model, config, batch_size: [ROOT/'models/pretrained'/model, config])
 def read_separator(model, config, batch_size):
-    import torch
-    from audio_separator.separator import Separator
-    from audio_separator.separator.architectures import mdxc_separator
+    torch, Separator, mdxc_separator = import_separator()
     if os.getenv('KARAOKE_EVENTS_STDOUT') == '1':
         # This pinned implementation uses tqdm only around its inference loop.
         mdxc_separator.tqdm = progress_items
@@ -163,7 +169,7 @@ def read_separator(model, config, batch_size):
     # The inspected local 0.44.5 implementation treats `overlap` as HOP seconds,
     # not a fraction or overlap count. Explicitly request 50% window overlap.
     instance.overlap = (chunk//2)/44100
-    return instance, chunk, mdxc_separator
+    return instance, chunk
 
 
 def move_separator(instance, device):
@@ -202,11 +208,11 @@ def main():
     if args.batch_size < 1:
         parser.error('--batch-size must be positive')
     report_progress(detail='加载模型')
+    torch, _, mdxc_separator = import_separator()
     started = time.perf_counter()
     config_path = args.config.resolve(strict=True) if args.config else None
-    instance, chunk, mdxc_separator = load_separator(args.model, args.config and str(args.config), args.batch_size)
+    instance, chunk = load_separator(args.model, args.config and str(args.config), args.batch_size)
     device = move_separator(instance, args.device)
-    import torch
     load_seconds = time.perf_counter()-started
     def infer(x):
         gain = min(1., .7/max(float(np.max(np.abs(x))), 1e-8))

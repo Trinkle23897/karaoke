@@ -5,7 +5,6 @@ import json
 import re
 import sys
 import unicodedata
-from functools import lru_cache
 
 import numpy as np
 import torch
@@ -37,7 +36,7 @@ class EnglishSofaAligner:
         self.extract = MelSpectrogram(n_mel_channels=c['n_mels'], sampling_rate=c['sample_rate'],
             win_length=c['win_length'], hop_length=c['hop_length'], n_fft=c['n_fft'],
             mel_fmin=c['fmin'], mel_fmax=c['fmax'], clamp=c['clamp'])
-        self.lexicon = {}
+        self.lexicon, self.pronunciations = {}, {}
         for line in (ASSETS / 'dict.txt').read_text().splitlines():
             fields = line.split()
             if fields:
@@ -60,8 +59,13 @@ class EnglishSofaAligner:
             pronunciation='Release dictionary first; bundled G2P for unseen words; no per-song changes',
             window='Coarse singing-model line interval +/- 0.8s; no word-time priors or first-word pinning')
 
-    @lru_cache(maxsize=4096)
     def pronunciation(self, word):
+        # A cache on the function itself would keep this model in GPU memory after its stage.
+        if word not in self.pronunciations:
+            self.pronunciations[word] = self.look_up(word)
+        return self.pronunciations[word]
+
+    def look_up(self, word):
         text = unicodedata.normalize('NFKD', latin_word_text(word).casefold()).replace('’', "'")
         key = re.sub(r"[^a-z'\-]", '', text).strip("'-")
         phones = self.lexicon.get(key)

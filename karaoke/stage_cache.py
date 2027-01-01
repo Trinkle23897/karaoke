@@ -13,7 +13,7 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-# Only stage_host.py sets this. Everywhere else a call loads and hashes afresh.
+# Only stage_host.py sets this. Everywhere else a call loads afresh.
 resident: bool = False
 kept: dict[str, tuple] = {}
 
@@ -40,9 +40,9 @@ def keep_in_host(files):
 
 
 def file_digest(path):
-    """Hash a file; a stage host reads unchanged gigabytes of model weights only once."""
+    """Hash a file; a process reads unchanged gigabytes of model weights for this only once."""
     path = Path(path)
-    if not resident or path.suffix not in ('.pt', '.ckpt'):
+    if path.suffix not in ('.pt', '.ckpt'):
         return digest(path)
     stat = path.stat()
     return _weights_digest(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))

@@ -6,7 +6,7 @@ import inspect
 import json
 import time
 from collections.abc import Iterable
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from importlib.metadata import version
 from pathlib import Path
@@ -1308,24 +1308,30 @@ def whisper_weights(name):
     return Path(__file__).resolve().parent/f'models/alignment/whisper/{name}.pt'
 
 
+def weights_complete(name):
+    """Make the same check as load_model(), which downloads any other file again in place."""
+    weights = whisper_weights(name)
+    return weights.is_file() and sha(weights) == whisper._MODELS[name].split('/')[-2]
+
+
 @keep_in_host(lambda name: [whisper_weights(name)])
 def read_aligner(name):
     """Read weights into main memory, where they can wait without occupying the GPU."""
-    import fcntl
     weights = whisper_weights(name)
-    weights.parent.mkdir(parents=True, exist_ok=True)
-    # load_model() checks the file and downloads missing or partial weights over it, so
-    # no other process may read or write it until that is done.
-    with weights.with_suffix('.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with ExitStack() as handles:
+        # Nothing writes to complete weights, so reading them needs neither a lock nor a
+        # writable folder. Otherwise one process downloads, and the next ones check again.
+        if not weights_complete(name):
+            import fcntl
+            weights.parent.mkdir(parents=True, exist_ok=True)
+            lock = handles.enter_context(weights.resolve().with_suffix('.lock').open('a'))
+            fcntl.flock(lock, fcntl.LOCK_EX)
         return stable_whisper.load_model(name, device='cpu', download_root=str(weights.parent))
 
 
 def preload(name):
     """Read complete weights early; the first download belongs to the stage that needs them."""
-    weights = whisper_weights(name)
-    expected = whisper._MODELS[name].split('/')[-2]  # Whisper's own check before it downloads again.
-    if weights.is_file() and sha(weights) == expected:
+    if weights_complete(name):
         read_aligner(name)
 
 

@@ -281,22 +281,54 @@ class Pipeline:
         self.vocals = self.output/'music-separation/song/vocals.wav'
         self.checkpoints = StageCache(self.output)
         self.hosts: dict[str, StageHost] = {}
+        self.host_resources: ExitStack | None = None
 
     @contextmanager
     def resident_models(self):
-        """Load models while the song downloads, and keep them until it is finished."""
-        model, batch_size = 'vocals_mel_band_roformer', int(os.getenv('KARAOKE_SEPARATION_BATCH_SIZE', '1'))
-        try:
-            self.hosts['separation'] = StageHost(self.separator_python)
-            self.hosts['separation'].preload('benchmark_neural.py', 'load_separator', model+'.ckpt',
-                str(ROOT/f'models/pretrained/{model}.yaml'), batch_size)
-            self.hosts['alignment'] = StageHost(sys.executable)
-            self.hosts['alignment'].preload('align_lyrics_whisper.py', 'preload', 'large-v3-turbo')
+        """Let this song keep its models loaded from its turn to download until it is finished."""
+        with ExitStack() as self.host_resources:
             yield
-        finally:
-            for host in self.hosts.values():
-                host.close()
-            self.hosts.clear()
+        self.host_resources = None
+
+    def start_hosts(self):
+        """Load models during the download, or at once if the audio is already here.
+
+        Hosts hold gigabytes even while their song waits. Songs still waiting to download
+        therefore have none, nor do more songs than may compute at the same time; the
+        others run each stage as its own process.
+        """
+        resources = self.host_resources
+        if resources is None or self.hosts or not self.reserve_hosts(resources):
+            return
+        model, batch_size = 'vocals_mel_band_roformer', int(os.getenv('KARAOKE_SEPARATION_BATCH_SIZE', '1'))
+        resources.callback(self.hosts.clear)
+        for kind, python, preload in (
+                ('separation', self.separator_python, ('benchmark_neural.py', 'load_separator', model+'.ckpt',
+                    str(ROOT/f'models/pretrained/{model}.yaml'), batch_size)),
+                ('alignment', sys.executable, ('align_lyrics_whisper.py', 'preload', 'large-v3-turbo'))):
+            host = StageHost(python)
+            resources.callback(host.close)
+            host.preload(*preload)
+            self.hosts[kind] = host
+
+    def reserve_hosts(self, resources):
+        directory = os.getenv('KARAOKE_STAGE_LOCK_DIR')
+        if not directory:
+            return True
+        import fcntl
+        for slot in self.lane_slots('hosts', self.compute_concurrency, Path(directory), resources):
+            try:
+                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            return True
+        return False
+
+    @staticmethod
+    def lane_slots(lane, capacity, folder, handles):
+        folder.mkdir(parents=True, exist_ok=True)
+        return [handles.enter_context((folder/(lane+('' if i == 0 else f'.{i}')+'.lock')).open('a'))
+                for i in range(capacity)]
 
     def preload_language(self, text):
         """The lyric language selects the singing model, usually long before the vocals are separated."""
@@ -309,12 +341,6 @@ class Pipeline:
             for script in ('align_repeated_lyrics.py', CONTEXT_STAGE):
                 host.preload(script)
         host.preload('timing_validation.py')
-
-    def resolve_device(self):
-        if self.device == 'auto':
-            import torch
-            self.device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
-        return self.device
 
     def stage_spec(self, name, command):
         """Explicit inputs/outputs prevent a downstream fix from discarding upstream work."""
@@ -483,6 +509,8 @@ class Pipeline:
         self.stage_event(name, 'ready')
         with self.stage_slot(name):
             self.stage_event(name, 'resource_acquired')
+            if name == 'download':
+                self.start_hosts()
             return self.run_subprocess(name, command, timeout)
 
     @contextmanager
@@ -505,8 +533,7 @@ class Pipeline:
         request = folder/f'{lane}.{os.getpid()}.{threading.get_ident()}.{stamp}.json'
         capacity = self.compute_concurrency if lane in ('separation', 'alignment', 'packaging') else 1
         with request.open('x+') as registration, ExitStack() as handles:
-            slots = [handles.enter_context((folder/(lane+('' if i == 0 else f'.{i}')+'.lock')).open('a'))
-                     for i in range(capacity)]
+            slots = self.lane_slots(lane, capacity, folder, handles)
             slot = None
             fcntl.flock(registration, fcntl.LOCK_EX)
             json.dump(dict(job=self.output.name, ready=stamp, url=self.request['url']), registration)
@@ -653,6 +680,7 @@ class Pipeline:
             if valid:
                 if not 0 < source['duration'] <= self.max_duration+1:
                     raise StageFailure('download', '缓存视频超过当前时长上限')
+                self.start_hosts()
                 self.source_metadata_ready()
                 if source.get('audio_only') and not self.audio_only and not self.audio_first:
                     metadata = self.promote_video(metadata, source)
@@ -1283,7 +1311,6 @@ class Pipeline:
             artifacts.update(instrumental_preview='stems/instrumental.mp3',
                 backing_vocals_preview='stems/backing-vocals.mp3', lead_vocals_preview='stems/lead.mp3')
         with ThreadPoolExecutor(max_workers=4) as pool:
-            device = pool.submit(self.resolve_device)
             text, text_duration = None, None
             def start_text(metadata, duration):
                 nonlocal text, text_duration
@@ -1303,7 +1330,9 @@ class Pipeline:
                                   seconds=min(30, source_duration*.1))
                 return result
             video = pool.submit(complete_video) if not self.audio_only else None
-            device.result()
+            if self.device == 'auto':
+                import torch
+                self.device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
             audio = self.output/'source-44100.wav'
             self.run('decode_audio', ['ffmpeg', '-v', 'error', '-nostdin', '-i', self.source,
                 '-map', '0:a:0', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_f32le', audio])

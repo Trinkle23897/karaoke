@@ -38,6 +38,16 @@ STAGES = {str(ROOT/name): kind for kind, names in dict(
                CONTEXT_STAGE, 'timing_validation.py')).items() for name in names}
 
 
+def signal_group(process, number):
+    """Signal a new session's leader and every descendant that is still running."""
+    try:
+        os.killpg(process.pid, number)
+    except (ProcessLookupError, PermissionError):
+        # No process is left to stop. While exited descendants still await reaping,
+        # macOS reports this as EPERM instead of ESRCH.
+        pass
+
+
 def read_block(stream, command, timeout, started):
     remaining = timeout-(time.perf_counter()-started)
     with selectors.DefaultSelector() as selector:

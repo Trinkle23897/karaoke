@@ -6208,7 +6208,8 @@ def separation_song(tmp_path, monkeypatch):
     output.mkdir()
     audio = output/'source-44100.wav'
     sf.write(audio, np.random.default_rng(1).uniform(-.5, .5, (4410, 2)), 44100, subtype='FLOAT')
-    def song():
+    def song(output=output):
+        output.mkdir(exist_ok=True)
         pipeline = Pipeline(dict(url=URL), output, device='cuda')
         def separate(stage, model, source, folder):
             inputs = output/f'{stage}.json'
@@ -6221,8 +6222,10 @@ def separation_song(tmp_path, monkeypatch):
             separate('separate_music', 'vocals_mel_band_roformer', audio, 'music-separation')
         def lead():
             separate('separate_lead', 'karaoke_bs_roformer_anvuew', output/'music-separation/song/vocals.wav', 'lead-separation')
-        return SimpleNamespace(pipeline=pipeline, music=music, lead=lead)
-    return SimpleNamespace(new=song, events=events, output=output, slots=tmp_path/'slots',
+        def download():
+            pipeline.run('download', [sys.executable, '-c', 'pass'])
+        return SimpleNamespace(pipeline=pipeline, download=download, music=music, lead=lead)
+    return SimpleNamespace(new=song, host=Host, events=events, output=output, slots=tmp_path/'slots',
                            config=models/'vocals_mel_band_roformer.yaml')
 
 
@@ -6234,6 +6237,7 @@ def test_a_separation_model_stays_off_the_gpu_while_another_song_has_the_lane(se
     with (separation_song.slots/'separation.lock').open('a') as other, ThreadPoolExecutor(1) as pool:
         fcntl.flock(other, fcntl.LOCK_EX)
         with song.pipeline.resident_models():
+            song.download()
             stage = pool.submit(song.music)
             try:
                 deadline = time.monotonic()+8
@@ -6250,28 +6254,98 @@ def test_a_separation_model_stays_off_the_gpu_while_another_song_has_the_lane(se
 def test_a_preloaded_separation_model_stays_off_the_gpu_when_both_stages_are_cached(separation_song):
     first, events = separation_song.new(), separation_song.events
     with first.pipeline.resident_models():
+        first.download()
         first.music()
         first.lead()
     assert events == ['load on cpu', 'move to cuda']*2
     events.clear()
     again = separation_song.new()
     with again.pipeline.resident_models():
+        again.download()
         again.music()
         again.lead()
     assert {name: row['status'] for name, row in again.pipeline.timeline.items()} == dict(
-        separate_music='cached', separate_lead='cached')
+        download='completed', separate_music='cached', separate_lead='cached')
     assert events == ['load on cpu']
 
 
 def test_a_configuration_edited_after_preloading_is_the_one_that_runs(separation_song):
     song, config = separation_song.new(), separation_song.config
     with song.pipeline.resident_models():
+        song.download()
         config.write_text(config.read_text().replace('81', '41'))
         song.music()
     record = json.loads((separation_song.output/'music-separation/model.json').read_text())
     assert record['config']['sha256'] == hashlib.sha256(config.read_bytes()).hexdigest()
     assert record['chunk_samples'] == 10*(41-1)
     assert separation_song.events == ['load on cpu', 'load on cpu', 'move to cuda']
+
+
+def test_songs_waiting_to_download_or_beyond_the_compute_limit_have_no_hosts(separation_song, tmp_path):
+    import fcntl
+    from concurrent.futures import ThreadPoolExecutor
+    songs = [separation_song.new(tmp_path/name) for name in ('first', 'second', 'third')]
+    first, second, third = songs
+    separation_song.slots.mkdir()
+    with ThreadPoolExecutor(3) as pool, first.pipeline.resident_models():
+        with (separation_song.slots/'download.lock').open('a') as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            turn = pool.submit(first.download)
+            try:
+                deadline = time.monotonic()+8
+                while not first.pipeline.stage_progress.get('download', {}).get('waiting') and not turn.done():
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
+                assert not first.pipeline.hosts and not separation_song.events
+            finally:
+                fcntl.flock(other, fcntl.LOCK_UN)
+            turn.result()
+        assert set(first.pipeline.hosts) == {'separation', 'alignment'}
+        with second.pipeline.resident_models():
+            second.download()
+            assert not second.pipeline.hosts
+            assert second.pipeline.timeline['download']['status'] == 'completed'
+        assert separation_song.events == ['load on cpu']
+    with third.pipeline.resident_models():
+        third.download()
+        assert set(third.pipeline.hosts) == {'separation', 'alignment'}  # The first song returned its place.
+    assert not first.pipeline.hosts and not third.pipeline.hosts
+
+
+def test_a_song_with_cached_audio_starts_its_hosts_without_downloading(separation_song):
+    from karaoke.pipeline import file_hash
+    song = separation_song.new()
+    source = separation_song.output/'download/source.mkv'
+    source.parent.mkdir()
+    source.write_bytes(b'audio')
+    (source.parent/'source.info.json').write_text(json.dumps(dict(title='Song', duration=1.)))
+    (separation_song.output/'source.json').write_text(json.dumps(dict(url=URL, input_url=URL,
+        sha256=file_hash(source), duration=1.)))
+    song.pipeline.download(artwork=False)
+    assert not song.pipeline.hosts  # Restoring a video, for example, needs no model.
+    with song.pipeline.resident_models():
+        song.pipeline.download(artwork=False)
+        assert set(song.pipeline.hosts) == {'separation', 'alignment'}
+        assert 'download' not in song.pipeline.timeline
+
+
+def test_recorded_load_time_leaves_out_importing_the_library(separation_song, monkeypatch):
+    library: Any = sys.modules['audio_separator.separator']
+    separator = library.Separator
+    def first_import(name):
+        if name != 'Separator':
+            raise AttributeError(name)
+        time.sleep(1)
+        library.Separator = separator
+        return separator
+    monkeypatch.delattr(library, 'Separator')
+    monkeypatch.setattr(library, '__getattr__', first_import, raising=False)
+    song = separation_song.new()
+    song.pipeline.hosts['separation'] = separation_song.host(sys.executable)
+    song.music()
+    record = json.loads((separation_song.output/'music-separation/model.json').read_text())
+    assert separation_song.events == ['load on cpu', 'move to cuda']
+    assert 0 < record['load_seconds_excluding_imports'] < .9
 
 
 def test_whisper_weights_are_downloaded_once_and_never_by_a_preload(tmp_path, monkeypatch):
@@ -6315,6 +6389,34 @@ def test_whisper_weights_are_downloaded_once_and_never_by_a_preload(tmp_path, mo
     assert len(downloads) == 1 and len(loads) == 3
 
 
+def test_complete_whisper_weights_load_from_a_folder_that_cannot_be_written(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from karaoke import align_lyrics_whisper as aligner
+    content = b'complete whisper weights'
+    weights = tmp_path/'large-v3-turbo.pt'
+    weights.write_bytes(content)
+    monkeypatch.setattr(aligner, 'whisper_weights', lambda name: weights)
+    monkeypatch.setitem(aligner.whisper._MODELS, 'large-v3-turbo',
+                        f'https://example.invalid/{hashlib.sha256(content).hexdigest()}/large-v3-turbo.pt')
+    loads = []
+    monkeypatch.setattr(aligner.stable_whisper, 'load_model', lambda name, **options: loads.append(name))
+    # Root, which runs many containers, ignores a read-only mode; refuse every write here instead.
+    original = Path.open
+    def read_only(path, mode='r', *args, **options):
+        if path.parent == tmp_path and set(mode) & set('wax+'):
+            raise PermissionError(13, 'Permission denied', str(path))
+        return original(path, mode, *args, **options)
+    monkeypatch.setattr(Path, 'open', read_only)
+    aligner.read_aligner('large-v3-turbo')
+    aligner.preload('large-v3-turbo')
+    assert loads == ['large-v3-turbo']*2
+    with original(weights, 'wb') as stream:
+        stream.write(content[:10])
+    with pytest.raises(PermissionError):
+        aligner.read_aligner('large-v3-turbo')  # It cannot be repaired here, or by two processes at once.
+
+
 def test_a_host_leaves_no_model_on_the_gpu_between_stages(monkeypatch):
     from karaoke import stage_cache, stage_host
     torch = pytest.importorskip('torch')
@@ -6330,6 +6432,27 @@ def test_a_host_leaves_no_model_on_the_gpu_between_stages(monkeypatch):
     stage_host.release_memory('align_lyrics_whisper.py')
     assert singing.device == independent.device == 'cpu'
     assert set(kept) == {'read_singing_model', 'read_mms_model'}
+
+
+def test_the_english_review_model_is_freed_when_its_stage_ends(monkeypatch):
+    import weakref
+
+    from align_english_sofa import EnglishSofaAligner
+    from karaoke import stage_cache, stage_host
+    torch = pytest.importorskip('torch')
+    monkeypatch.setattr(stage_cache, 'kept', {})
+    def review():
+        aligner = object.__new__(EnglishSofaAligner)
+        aligner.model, aligner.lexicon, aligner.pronunciations = torch.nn.Linear(2, 2), {}, {}
+        aligner.model.vocab = {'AH': 1}
+        aligner.g2p = SimpleNamespace(predict_str=Mock(return_value=['AH']))
+        for _ in range(2):
+            assert aligner.pronunciation('word') == ['AH']
+        aligner.g2p.predict_str.assert_called_once_with('word')
+        return weakref.ref(aligner.model)
+    models = [review(), review()]
+    stage_host.release_memory(stage_host.CONTEXT_STAGE)
+    assert [model() for model in models] == [None, None]
 
 
 def test_a_busy_host_does_not_delay_a_parallel_stage(hosted_stage):
@@ -9376,7 +9499,7 @@ def test_english_phonetic_normalization_preserves_caller_audio(sliced, word):
     from align_english_sofa import EnglishSofaAligner
     model = object.__new__(EnglishSofaAligner)
     model.device = 'cpu'
-    model.lexicon = {key: ['AA'] for key in ('word', 'a', 'cafe')}
+    model.lexicon, model.pronunciations = {key: ['AA'] for key in ('word', 'a', 'cafe')}, {}
     model.g2p = SimpleNamespace(predict_str=Mock(side_effect=AssertionError('Known word sent to G2P')))
     normalized = []
     def extract(wave):
@@ -9408,7 +9531,7 @@ def test_english_phonetic_normalization_preserves_caller_audio(sliced, word):
 def test_english_pronunciation_normalizes_model_input_before_g2p(word, key):
     from align_english_sofa import EnglishSofaAligner
     model = object.__new__(EnglishSofaAligner)
-    model.lexicon, model.model = {}, SimpleNamespace(vocab={'AH': 1})
+    model.lexicon, model.pronunciations, model.model = {}, {}, SimpleNamespace(vocab={'AH': 1})
     model.g2p = SimpleNamespace(predict_str=Mock(return_value=['<s>', 'AH']))
     if key is None:
         with pytest.raises(ValueError, match='Unsupported pronunciation'):
